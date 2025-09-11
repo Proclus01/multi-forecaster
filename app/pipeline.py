@@ -1,11 +1,12 @@
 # app/pipeline.py
 """
 Forecasting pipeline with Champion–Challenger selection, storage, evaluation,
-configurable fallback CI band for NP, model caching, reduced logging noise, and text progress bars.
+configurable fallback CI band for NP, model caching, reduced logging noise, text progress bars,
+and full‑year roll‑ups.
 
 New in this version
 -------------------
-- Excel writer now respects the pipeline's save_dir via ExcelResultsWriter(base_dir=save_dir).
+- Excel writer respects the pipeline's save_dir via ExcelResultsWriter(base_dir=save_dir).
 - Global CI quantiles on ForecastConfig (ci_lower_q/ci_upper_q), used by bootstrap CI.
 - ResidualBootstrapCI options: error_mode and similar_month_pool wired from config.
 - Optional non-negative Ridge stacking via ForecastConfig.ridge_non_negative.
@@ -36,6 +37,22 @@ Enhancements (2025-09-11, this refactor)
   * New config flag write_model_actuals_in_full_year controls whether per-model columns
     in full_year_df are filled with the actual for months with known actuals (True,
     backward-compatible) or left as NaN (False) to preserve model identities.
+
+Additional improvements in this update
+--------------------------------------
+- Early-FY fallback visibility:
+  * Emit an INFO log when any needed forecast dates precede last_observed_date (these
+    early-FY missing months will be filled via month-of-year fallback, not backcast).
+- Persist stacker imputation diagnostics:
+  * Persist the last imputation diagnostics (if produced by a stacker) into state.pkl and
+    include a small summary in meta.json for auditability.
+- Interpretability breadcrumbs:
+  * For RidgeStackingFunctional, persist both raw coefficients and normalized_weights to
+    facilitate downstream dashboards and audits (also added to meta.json).
+- Champion–Challenger summary:
+  * Save a compact selection summary (champion, tail_smape, penalized_score) into meta.json.
+- Prefixed logger:
+  * Use a series/year–prefixed logger (from app.utils.logging) to make multi-series logs clearer.
 """
 
 from __future__ import annotations
@@ -50,7 +67,6 @@ from typing import Dict, List, Literal, Optional, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.metrics import mean_absolute_percentage_error, mean_squared_error
 
 from .core.aggregation import (
     AggregationFunctional,
@@ -72,6 +88,21 @@ from .selection.aggregator_select import (
     OverfitGuard,
 )
 from .storage.store import ForecastStore
+
+# Optional prefixed-logger helper
+try:
+    # Expected to be provided by app/utils/logging.py as per recommendation.
+    # The helper should return a LoggerAdapter or similar that prefixes logs with series/year.
+    from .utils.logging import get_series_logger  # type: ignore
+except Exception:  # pragma: no cover
+
+    def get_series_logger(
+        base_logger: logging.Logger, series_id: str, year: int
+    ) -> logging.Logger:
+        """
+        Fallback: return the base logger unchanged if the helper is not available.
+        """
+        return base_logger
 
 
 @dataclass
@@ -178,7 +209,7 @@ class ForecastConfig:
     write_excel_results: bool = True
     # Write full-year (12 months) rows into artifacts (CSV/plot/Excel)
     write_full_year_output: bool = False
-    # New: control per-model columns in full-year for months with actuals
+    # Control per-model columns in full-year for months with actuals
     write_model_actuals_in_full_year: bool = True
 
 
@@ -354,7 +385,7 @@ class EnsembleForecastOperator(ForecastOperator):
             )
         agg_name = self.functional.get_name()
         self.logger.info(
-            "Aggregation: %s | Mode: %s | Weighting metric: %s",
+            "Aggregation: %s | Mode: %s | Weighting: %s",
             agg_name,
             self.cfg.aggregator_mode,
             self.cfg.weighting_metric,
@@ -474,10 +505,6 @@ class EnsembleForecastOperator(ForecastOperator):
         # Defensive: if an actual became available between "missing-months" detection
         # and this write, overwrite all columns for that row (including per-model)
         # with the actual value in df_fc/df_lo/df_hi to reflect ground truth.
-        # Note: This is intentionally conservative and may surprise users expecting
-        # per-model identities to remain untouched for those months. The full-year
-        # frame (full_year_df) preserves model identities for known-actual months
-        # when `write_model_actuals_in_full_year=False`.
         for ds in df_fc.index:
             m = int(ds.month)
             actual = B.seasonal_pivot_all.at[m, fy]
@@ -707,12 +734,20 @@ class ForecastPipeline:
 
             pb.close()
 
-            if len(preds) > 0 and np.all(np.isfinite(preds)):
-                cm = mean_absolute_percentage_error(acts, preds) * 100
-                cr = np.sqrt(mean_squared_error(acts, preds))
-                self.logger.info("Incremental %s: MAPE%%=%.2f, RMSE=%.2f", y, cm, cr)
-            else:
-                self.logger.info("Incremental %s: insufficient predictions.", y)
+            # Compute quick metrics (not persisted)
+            try:
+                from app.core.metrics import mape as _mape, rmse as _rmse
+
+                if len(preds) > 0 and np.all(np.isfinite(preds)):
+                    cm = _mape(acts, preds) * 100.0
+                    cr = _rmse(acts, preds)
+                    self.logger.info(
+                        "Incremental %s: MAPE%%=%.2f, RMSE=%.2f", y, cm, cr
+                    )
+                else:
+                    self.logger.info("Incremental %s: insufficient predictions.", y)
+            except Exception:
+                self.logger.info("Incremental %s: metrics unavailable.", y)
 
     # -------------------- Artifacts --------------------
 
@@ -830,20 +865,53 @@ class ForecastPipeline:
         """
         Execute a full forecast run for a given SeriesState.
 
-        Returns
-        -------
-        ForecastResult
-            The ensemble forecast with per-model columns and CIs.
+        Improvements in this implementation:
+        - Emits an INFO log when early-FY missing months will be filled via fallback.
+        - Persists stacker imputation diagnostics (if produced) into the saved state and meta.
+        - Persists interpretability breadcrumbs (coefficients and normalized weights when available).
+        - Adds a compact champion summary to meta.json.
         """
         # Reduce noise from optional libs during runs
         import warnings
 
         warnings.filterwarnings("ignore")
 
+        # Prefixed logger for this series/year context
+        run_logger = get_series_logger(
+            self.logger, state.series_id, state.forecast_year
+        )
+
         store = ForecastStore(base_dir=save_dir or "forecasts")
         prev = (
             store.load_state(state.series_id, state.forecast_year) if save_dir else None
         )
+
+        # Detect early-FY missing months relative to last_observed_date and emit INFO
+        try:
+            fy = state.forecast_year
+            last = pd.to_datetime(state.last_observed_date).normalize()
+            last_month_start = pd.to_datetime(f"{last.year}-{int(last.month):02d}-01")
+            missing = [
+                int(m) for m, v in state.seasonal_pivot_all[fy].items() if pd.isna(v)
+            ]
+            needed_dates = pd.DatetimeIndex(
+                [pd.to_datetime(f"{fy}-{m:02d}-01") for m in missing], name="ds"
+            ).sort_values()
+            early_needed = [d for d in needed_dates if d < last_month_start]
+            if early_needed:
+                run_logger.info(
+                    "Backcast disabled: early-FY missing months detected (%s) precede last observed %s; "
+                    "these months will be filled via month-of-year fallback, not backcast modeling.",
+                    ", ".join(
+                        sorted(
+                            {str(int(pd.to_datetime(d).month)) for d in early_needed}
+                        )
+                    ),
+                    last_month_start.strftime("%Y-%m-%d"),
+                )
+        except Exception:
+            # Best-effort informational log; continue regardless
+            pass
 
         # Train operator and optionally merge past residual pools to stabilize CIs
         self.operator.fit(state)
@@ -881,11 +949,11 @@ class ForecastPipeline:
                     self.operator.functional = (
                         OnlineInverseErrorWeightsFunctional.from_state(prev_func_state)
                     )
-                    self.logger.info(
+                    run_logger.info(
                         "Warm-started ONLINE_INVERSE_ERROR weights from previous run."
                     )
                 except Exception:
-                    self.logger.warning(
+                    run_logger.warning(
                         "Failed to warm-start ONLINE_INVERSE_ERROR; continuing with freshly fitted weights."
                     )
 
@@ -946,7 +1014,7 @@ class ForecastPipeline:
                         self.operator.functional.update(
                             actuals=actuals_series, preds=preds_df
                         )
-                        self.logger.info(
+                        run_logger.info(
                             "ONLINE_INVERSE_ERROR: weights updated using %d FY actual months.",
                             len(fy_actuals),
                         )
@@ -1046,6 +1114,7 @@ class ForecastPipeline:
                     notes=notes,
                 )
 
+            # Build base meta
             meta = store.build_meta(
                 series_id=state.series_id,
                 year=state.forecast_year,
@@ -1078,6 +1147,58 @@ class ForecastPipeline:
                 git_commit=os.getenv("GIT_COMMIT", None),
             )
 
+            # --------- Interpretability breadcrumbs and diagnostics ---------
+            # Stacker imputation diagnostics (if produced)
+            imputation_stats = getattr(
+                self.operator.functional, "_last_imputation_stats", None
+            )
+            if imputation_stats and isinstance(imputation_stats, dict):
+                meta["imputation_stats"] = {
+                    k: float(v) for k, v in imputation_stats.items()
+                }
+
+            # Functional coefficients and normalized weights (Ridge exposes normalized_weights)
+            coefficients = None
+            normalized_weights = None
+            try:
+                coefficients = self.operator.functional.coefficients()
+            except Exception:
+                coefficients = None
+            try:
+                if hasattr(self.operator.functional, "normalized_weights"):
+                    normalized_weights = self.operator.functional.normalized_weights("abs")  # type: ignore[attr-defined]
+            except Exception:
+                normalized_weights = None
+
+            if coefficients:
+                meta.setdefault("functional_interpretability", {})
+                meta["functional_interpretability"]["coefficients"] = coefficients
+            if normalized_weights:
+                meta.setdefault("functional_interpretability", {})
+                meta["functional_interpretability"][
+                    "normalized_weights_abs"
+                ] = normalized_weights
+
+            # Compact champion summary (tail_smape + penalized_score)
+            if self.operator.champion_spec:
+                champ_name = self.operator.champion_spec.get("name")
+                champ_params = self.operator.champion_spec.get("params")
+                tail_smape = None
+                penalized = None
+                if self.operator.leaderboard:
+                    for row in self.operator.leaderboard:
+                        if row.get("name") == champ_name:
+                            tail_smape = row.get("tail_smape")
+                            penalized = row.get("penalized_score")
+                            break
+                meta["selection_summary"] = {
+                    "champion": champ_name,
+                    "params": champ_params,
+                    "tail_smape": tail_smape,
+                    "penalized_score": penalized,
+                }
+
+            # Build predictions table for store
             preds_for_store = result.df_fc.copy()
             preds_for_store["Low"] = result.df_lo["Ensemble"]
             preds_for_store["High"] = result.df_hi["Ensemble"]
@@ -1087,6 +1208,7 @@ class ForecastPipeline:
                 .set_index("ds")
             )
 
+            # State object persisted (pickle – trusted environment only)
             state_obj: Dict[str, object] = {
                 "functional_name": self.operator.functional.get_name(),
                 "residuals_all": self.operator.residuals_all,
@@ -1099,6 +1221,15 @@ class ForecastPipeline:
                 # Track CI residual mode to guard cross-mode merges later
                 "ci_error_mode": self.config.residual_ci_error_mode,
             }
+            # Add diagnostics and interpretability to state
+            if imputation_stats and isinstance(imputation_stats, dict):
+                state_obj["imputation_stats"] = {
+                    k: float(v) for k, v in imputation_stats.items()
+                }
+            if coefficients:
+                state_obj["functional_coefficients"] = coefficients
+            if normalized_weights:
+                state_obj["functional_normalized_weights_abs"] = normalized_weights
 
             store.save_run(
                 series_id=state.series_id,
@@ -1113,7 +1244,7 @@ class ForecastPipeline:
             # Retro evaluation for previous run (if present)
             retro = self.evaluator.retro_evaluate_previous(store, state, run_id)
             if retro:
-                self.logger.info(
+                run_logger.info(
                     "Retro metrics for previous run %s: months=%d, MAPE=%.4f, SMAPE=%.4f, RMSE=%.4f",
                     retro["run_id_evaluated"],
                     retro["months_evaluated"],
@@ -1125,7 +1256,7 @@ class ForecastPipeline:
         # Summary line for logs
         annual, annual_l, annual_h = result.annual_summary()
         agg_name = self.operator.functional.get_name()
-        self.logger.info(
+        run_logger.info(
             "[%s %d] %s | Annual: $%.2f (CI: $%.2f – $%.2f) | Run: %s",
             state.series_id,
             state.forecast_year,

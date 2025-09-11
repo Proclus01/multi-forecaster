@@ -19,6 +19,7 @@ Updated: September 11, 2025
 - Models included
 - Ensembling & Champion–Challenger
 - Confidence intervals
+- Early‑FY missing months (fallback vs backcast)
 - Outputs & artifacts
 - Evaluation & retro metrics
 - CLI reference
@@ -46,10 +47,10 @@ Updated: September 11, 2025
 - Bounded caches with clear_cache():
   - ARIMA/Holt‑Winters parameter selection and NeuralProphet fitted models use bounded LRU caches (configurable size).
 - Diagnostics:
-  - Imputation diagnostics for stackers (Ridge/RandomTrees) at inference: % cells imputed, % rows fully imputed, missing columns added.
+  - Imputation diagnostics for stackers (Ridge/RandomTrees) at inference: % cells imputed, % rows fully imputed, missing columns added, and rows that still lack signal after imputation.
   - Online inverse‑error exposes current weights (coefficients) and supports warm‑start from store.
 - Interpretability helper:
-  - RidgeStackingFunctional.normalized_weights(mode="abs"|"softmax") for audit‑friendly, normalized, non‑negative views of coefficients.
+  - RidgeStackingFunctional.normalized_weights("abs"|"softmax") for audit‑friendly, normalized, non‑negative views of coefficients.
 - Artifacts:
   - Per‑run CSV/PNG and optional Excel workbook export; notes include aggregation mode, champion, leaderboard.
 - Full‑year roll‑up:
@@ -371,7 +372,7 @@ Modes:
 - AUTO_CC: run Champion–Challenger (selection/aggregator_select.py):
   - Train each candidate on pre‑tail rows only.
   - Evaluate tail SMAPE on true holdout; log OOF SMAPE (reference), generalization gap (tail − pre‑tail), complexity penalty, and stability tie‑breaker (tail residual variance).
-  - Enforce optional min model coverage in tail; candidates can be disqualified with reason.
+  - Enforce optional min model coverage in the tail; candidates can be disqualified with reason.
 
 ---
 
@@ -380,16 +381,38 @@ Modes:
 Residual bootstrap (preferred when residuals exist):
 - Additive mode (default):
   - residuals e = y − ŷ; apply y_draw = point + e.
+  - Good when residual scale is roughly constant in absolute units (homoskedastic in level).
 - Multiplicative mode:
   - residuals are relative shocks r = (y − ŷ) / |y| computed during training.
-  - apply y_draw = point × (1 + r). For point=0, bands collapse to 0 by construction.
-- Options:
-  - Month‑of‑year conditioning and optional quarter pooling for small per‑month pools.
-  - Minimum band floor enforces a conservative half‑width when pools are tiny.
+  - Apply y_draw = point × (1 + r).
+  - Bands scale naturally with the level and collapse to (0,0) when the point forecast is 0.
+  - Often preferred for non‑negative business series where uncertainty grows with level.
+
+Conditioning and pooling:
+- Month‑of‑year conditioning and optional quarter pooling increase effective residual pool size.
+- Minimum band floor (min_band_pct) enforces a conservative half‑width when pools are tiny; in
+  multiplicative mode the floor is a percentage of the point forecast, so it is 0 when point=0.
 
 Model bands aggregation (fallback):
 - If insufficient residuals, aggregate per‑model lower/upper bands using the same functional.
 - Models without native bands use a symmetric ±p% around their point forecasts.
+
+---
+
+## Early‑FY missing months (fallback vs backcast)
+
+Behavior
+- When early months in the forecast year are missing but later months have actuals, the system does not “backcast” using models. Instead, those early months are filled using a conservative month‑of‑year fallback:
+  - Aggregate across training years (mean/median per config) for the same calendar month.
+  - If unavailable, progressively fall back to the most recent available year for that month, then 0 as a last resort to avoid NaNs.
+
+Visibility
+- The pipeline emits an INFO log when early‑FY missing months precede the last observed month:
+  Backcast disabled: early‑FY missing months detected (...) precede last observed YYYY‑MM‑01; these months will be filled via month‑of‑year fallback, not backcast modeling.
+
+Why this design
+- It avoids training special backcast models that add complexity and noise for a limited benefit in many business scenarios.
+- It keeps semantics stable: forecasts begin after the last observed month; earlier gaps are treated as data quality issues with deterministic, auditable fills.
 
 ---
 
@@ -426,7 +449,7 @@ Full‑year roll‑up:
 - full_year_df/full_year_lo/full_year_hi in ForecastResult combine 12 months (actuals + forecasts).
 - write_model_actuals_in_full_year controls whether per‑model columns are filled with actuals for known months or left blank.
 
-meta.json includes configuration (including residual_ci_error_mode) for audit.
+meta.json includes configuration (including residual_ci_error_mode), an imputation diagnostics summary (when applicable), and a compact selection summary (champion, tail SMAPE, penalized score).
 
 ---
 
@@ -450,14 +473,16 @@ python -m main csv <path/to.csv> --year 2025 --id SeriesA --save-dir forecasts
 
 Common flags:
 - --models <list> override model list.
-- --aggregator and --aggregator_mode (FIXED/AUTO_CC) via config; for CSV subcommand use --aggregator for FIXED mode.
+- --aggregator and --aggregator-mode (FIXED/AUTO_CC) via config; for CSV subcommand use --aggregator for FIXED mode.
 - --no-excel disable Excel workbook output.
 - --full-year-output write 12 months (actuals + forecasts) to artifacts.
-- --ci-mode {additive,multiplicative} choose CI residual semantics.
 - --full-year-model-fills {actual,blank,model} how to fill per‑model columns in full‑year outputs for months with actuals:
-  - actual (default behavior via config): per‑model = actuals.
+  - actual: per‑model = actuals.
   - blank: leave blank/NaN to preserve model outputs for forecast months only.
-  - model (accepted for forward compatibility; treated as blank in current release).
+  - model: accepted for forward compatibility; currently behaves like blank. The CLI prints a one‑time notice when used.
+- --ci-mode {additive,multiplicative} choose CI residual semantics:
+  - additive: absolute residuals; good if residual scale is stable in level units.
+  - multiplicative: relative shocks; bands scale with level and collapse to 0 when point=0 (typical for non‑negative business series).
 - --save-dir <dir> base directory for artifacts (use '' to disable saving).
 
 Note: --calibrate-from <year> is reserved for future use (pre‑seeding residual pools); not active in this release.
@@ -472,7 +497,7 @@ Note: --calibrate-from <year> is reserved for future use (pre‑seeding residual
 - NeuralProphet fitted model cache (bounded LRU):
   - Class methods: set_cache_maxsize(maxsize: int), clear_cache().
   - Config key: np_cache_maxsize.
-- Stackers (Ridge/RandomTrees) log imputation stats at DEBUG; escalate to INFO when more than 20% cells or 5% rows are imputed — helpful for noticing upstream model outages or data drift.
+- Stackers (Ridge/RandomTrees) log imputation stats at DEBUG; escalate to INFO when more than 20% cells or 5% rows are imputed—or when any rows still lack signal after imputation. These stats are also saved in meta/state for audit.
 - Residual bootstrap is vectorized; increase mc_simulations for smoother quantiles at higher runtime cost.
 
 ---
@@ -485,7 +510,7 @@ Note: --calibrate-from <year> is reserved for future use (pre‑seeding residual
 - Prophet / NeuralProphet warnings — Optional; if install is hard on your platform, keep them disabled.
 - ARIMA slow fit — Reduce arima_p/d/q ranges or rely on the adaptive downsizing for short histories.
 - Bands look too tight (multiplicative mode, small pools) — Consider quarter pooling, increasing simulations, or using additive mode until more residuals accumulate.
-- Imputation messages at INFO — Many imputed cells/rows suggest some model columns were missing; investigate upstream model predictions.
+- Imputation messages at INFO — Many imputed cells/rows suggest some model columns were missing; investigate upstream model predictions. The saved meta/state include a summary of imputation diagnostics.
 - Excel image missing — If openpyxl cannot embed the PNG, the workbook still writes numeric content.
 - Progress bars in CI logs — Set show_progress=False.
 
@@ -518,9 +543,6 @@ Registering via @register_model makes it discoverable. Then add "MyCoolModel" to
 Add a custom aggregator:
 - Implement AggregationFunctional (see app/core/aggregation.py) and wire it through AggregatorFactory for AUTO_CC or set cfg.aggregator for FIXED.
 
-Adapters:
-- Mirror LocationDataAdapter to convert your source data into SeriesState. Keep business naming/rules in app/adapters/* so the core remains open‑source friendly.
-
 Ridge interpretability:
 - Use RidgeStackingFunctional.normalized_weights("abs"|"softmax") to present normalized, non‑negative weights for audit; predictions still use true coefficients.
 
@@ -542,8 +564,8 @@ Forecast state is stored as a pickle (state.pkl). Do not load pickles from untru
   - Set random_state in ForecastConfig. Some external libs (Prophet/NeuralProphet) may still introduce slight nondeterminism.
 - How big should my history be?
   - At least 2–3 full years help; the pipeline has month‑of‑year fallbacks to avoid NaNs.
-- Multiplicative vs additive CI — which to choose?
-  - Additive uses absolute error pools; multiplicative uses relative shocks (r = (y − ŷ)/|y|). Multiplicative bands scale with the level and collapse to 0 when the point is 0, which is often desired for non‑negative business series.
+- Additive vs multiplicative CI — which to choose?
+  - Additive uses absolute error pools; multiplicative uses relative shocks (r = (y − ŷ)/|y|). Multiplicative bands scale with level and collapse to 0 when the point is 0, which is often desirable for non‑negative business series.
 
 ---
 

@@ -1,3 +1,4 @@
+# app/io/exporters.py
 from __future__ import annotations
 
 import os
@@ -41,7 +42,9 @@ class ExcelResultsWriter:
         return os.path.join(self.base_dir, f"{self.forecast_year}_results.xlsx")
 
     @staticmethod
-    def _cell_value(x: float | int | None, write_blank_for_nan: bool) -> float | int | None:
+    def _cell_value(
+        x: float | int | None, write_blank_for_nan: bool
+    ) -> float | int | None:
         """
         Convert value to a cell content honoring blank preference for NaN.
         Return None to produce an empty cell in Excel.
@@ -55,6 +58,19 @@ class ExcelResultsWriter:
         if np.isnan(xf):
             return None if write_blank_for_nan else xf
         return xf
+
+    def _dedup_sheet_name(self, wb: Workbook, base_name: str) -> str:
+        """
+        Compute a unique sheet name up to Excel's 31-char limit by appending a suffix.
+        This function returns a name that is guaranteed to be unused in the workbook.
+        """
+        base = base_name[:31]
+        name = base
+        suffix = 1
+        while name in wb.sheetnames:
+            suffix += 1
+            name = f"{base[:28]}_{suffix}"
+        return name
 
     def write(
         self,
@@ -71,29 +87,12 @@ class ExcelResultsWriter:
         notes: Optional[str] = None,
     ) -> None:
         """
-        Write or overwrite a worksheet with the forecast results.
+        Write or append a worksheet with the forecast results.
 
-        Parameters
-        ----------
-        sheet_name : str
-            Desired sheet name (will be truncated/deduped to satisfy Excel's 31-char limit).
-        header : List[str]
-            Column headers for the leading columns (Month, Ensemble, HighMidpoint, LowMidpoint, Low, High).
-            If include_month_name=True, a "MonthName" column is inserted after "Month".
-        df_fc : pd.DataFrame
-            Point forecasts (including 'Ensemble' and per-model columns).
-        df_lo : pd.DataFrame
-            Lower CI bound; must include 'Ensemble'.
-        df_hi : pd.DataFrame
-            Upper CI bound; must include 'Ensemble'.
-        model_cols : List[str]
-            List of per-model column names in df_fc to append after the standard columns.
-        annual, annual_l, annual_h : float
-            Annual totals and CI bounds for the ensemble.
-        plot_file : str
-            Path to the PNG plot to embed (best-effort).
-        notes : Optional[str]
-            Optional multi-line text block appended for audit details (champion, leaderboard, etc.).
+        Simplification
+        --------------
+        - We compute a unique sheet name once and directly create a new sheet with that
+          name. The previous logic that re-checked existence post-dedup was redundant.
         """
         wb_path = self._wb_path()
         os.makedirs(os.path.dirname(wb_path), exist_ok=True)
@@ -105,20 +104,9 @@ class ExcelResultsWriter:
             if "Sheet" in wb.sheetnames:
                 del wb["Sheet"]
 
-        # Excel sheet name max length is 31; dedupe if needed
-        base_name = sheet_name[:31]
-        name = base_name
-        suffix = 1
-        while name in wb.sheetnames:
-            suffix += 1
-            name = f"{base_name[:28]}_{suffix}"
-
-        # Create or clear the sheet
-        if name in wb.sheetnames:
-            ws = wb[name]
-            ws.delete_rows(1, ws.max_row)
-        else:
-            ws = wb.create_sheet(title=name)
+        # Compute a unique sheet name once and create the sheet
+        final_name = self._dedup_sheet_name(wb, sheet_name)
+        ws = wb.create_sheet(title=final_name)
 
         # Header (optionally insert MonthName)
         effective_header = list(header)
@@ -136,8 +124,12 @@ class ExcelResultsWriter:
             base_cols: List[float | int | None] = [
                 month_num,
                 self._cell_value(df_fc.loc[ds, "Ensemble"], self.write_blank_for_nan),
-                self._cell_value(df_fc.loc[ds, "High_Midpoint"], self.write_blank_for_nan),
-                self._cell_value(df_fc.loc[ds, "Low_Midpoint"], self.write_blank_for_nan),
+                self._cell_value(
+                    df_fc.loc[ds, "High_Midpoint"], self.write_blank_for_nan
+                ),
+                self._cell_value(
+                    df_fc.loc[ds, "Low_Midpoint"], self.write_blank_for_nan
+                ),
                 self._cell_value(df_lo.loc[ds, "Ensemble"], self.write_blank_for_nan),
                 self._cell_value(df_hi.loc[ds, "Ensemble"], self.write_blank_for_nan),
             ]
@@ -146,7 +138,8 @@ class ExcelResultsWriter:
                 base_cols.insert(1, month_name)
 
             model_vals = [
-                self._cell_value(df_fc.loc[ds, c], self.write_blank_for_nan) for c in model_cols
+                self._cell_value(df_fc.loc[ds, c], self.write_blank_for_nan)
+                for c in model_cols
             ]
             ws.append(base_cols + model_vals)
 

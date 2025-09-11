@@ -1,3 +1,4 @@
+# app/storage/store.py
 """
 ForecastStore: versioned storage for forecast runs, predictions, metrics, and state.
 
@@ -23,6 +24,12 @@ Auditability
 The pipeline writes relevant configuration (including 'residual_ci_error_mode')
 to meta.json. Use meta.json as the source of truth when inspecting the semantics
 of stored residual pools and CIs across runs.
+
+Enhancement (2025-09-11)
+------------------------
+- Writing the LATEST marker is now atomic (temp file + os.replace), with a tiny
+  retry loop to improve safety under concurrent writers (e.g., parallel runs
+  targeting the same series/year directory on shared storage).
 """
 
 from __future__ import annotations
@@ -30,6 +37,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -97,8 +106,6 @@ class ForecastStore:
     @staticmethod
     def new_run_id() -> str:
         ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-        import uuid
-
         return f"{ts}_{uuid.uuid4().hex[:8]}"
 
     # ---------- Save ----------
@@ -134,11 +141,56 @@ class ForecastStore:
         if oof_summary:
             _to_json(oof_summary, rdir / "oof_summary.json")
 
-        # Update LATEST
+        # Update LATEST atomically
         latest = self.latest_path(series_id, year)
         _ensure_dir(latest.parent)
-        latest.write_text(run_id + "\n")
+        self._atomic_write_text(latest, run_id + "\n")
+
         return rdir
+
+    def _atomic_write_text(
+        self, path: Path, text: str, retries: int = 3, backoff: float = 0.02
+    ) -> None:
+        """
+        Atomically write text to `path` using a temp file and os.replace.
+
+        Parameters
+        ----------
+        path : Path
+            Destination file path.
+        text : str
+            File content to write.
+        retries : int
+            Number of retries for os.replace under transient errors.
+        backoff : float
+            Seconds to sleep between retries.
+
+        Notes
+        -----
+        - os.replace is atomic on POSIX and Windows NTFS.
+        - The temp file is created in the same directory to ensure atomicity.
+        """
+        tmp_path = path.with_suffix(path.suffix + f".tmp.{uuid.uuid4().hex}")
+        try:
+            tmp_path.write_text(text, encoding="utf-8")
+            attempts = 0
+            while True:
+                try:
+                    os.replace(str(tmp_path), str(path))
+                    break
+                except Exception:
+                    attempts += 1
+                    if attempts > retries:
+                        # Fall back to non-atomic write as a last resort
+                        path.write_text(text, encoding="utf-8")
+                        break
+                    time.sleep(backoff)
+        finally:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except Exception:
+                pass
 
     def _write_table(
         self, df: pd.DataFrame, parquet_path: Path, csv_path: Path

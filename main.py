@@ -16,13 +16,22 @@ Enhancements (2025-09-11)
   and champion (when AUTO_CC is used).
 - New flag --aggregator-mode {FIXED,AUTO_CC} to explicitly select Champion–Challenger
   vs a fixed aggregator from the CLI.
+- CLI docs now explicitly call out:
+  * Early‑FY “missing months” fallback (no backcast): when early months in the forecast
+    year are missing but later months exist, those early months are filled via
+    month‑of‑year fallback rather than backcast modeling. The pipeline logs an INFO
+    line when this occurs.
+  * CI semantics guidance: “additive” uses absolute residuals; “multiplicative” uses
+    relative shocks that scale with the level and collapse to 0 when the point forecast
+    is 0 (bands at 0,0).
 
 Enhancements (Priority 2)
 -------------------------
 - --ci-mode {additive,multiplicative} to control how CI residuals are interpreted.
 - --full-year-model-fills {actual,blank,model} to choose how per-model columns are filled
   for months with actuals in the full-year sheet/content. Current pipeline supports
-  'actual' and 'blank'. The 'model' option is accepted for future compatibility.
+  'actual' and 'blank'. The 'model' option is accepted for future compatibility and
+  currently behaves like 'blank'; the CLI prints a one-time note when used.
 - Optional --calibrate-from <year> is parsed and forwarded into config (not used by
   the core pipeline yet; reserved for future calibration logic).
 """
@@ -51,9 +60,31 @@ from app.pipeline import ForecastConfig, ForecastPipeline
 def _register_csv_subcommand(subparsers: argparse._SubParsersAction) -> None:
     """
     Register the built-in 'csv' subcommand that forecasts a series from a CSV file.
+
+    Notes for users
+    ---------------
+    - Early‑FY “missing months” fallback (no backcast):
+      If the forecast year has some early months missing but later months present,
+      those early months are filled via month‑of‑year fallback rather than backcast.
+      The pipeline emits an INFO log noting the affected months.
+    - CI mode guidance:
+      * additive — uses absolute residuals (y − ŷ); good when residuals are roughly
+        homoskedastic in level units.
+      * multiplicative — uses relative shocks r = (y − ŷ)/|y| and applies
+        y_draw = point × (1 + r). Bands scale with the level and collapse to 0 when
+        the point forecast is 0. Prefer for non‑negative business series whose error
+        scales with level.
     """
     csvp = subparsers.add_parser(
-        "csv", help="Forecast from a CSV file with columns ds,y."
+        "csv",
+        help="Forecast from a CSV file with columns ds,y.",
+        description=(
+            "Forecast a single monthly series from a CSV. "
+            "Behavioral notes: early‑FY missing months (before the last observed month) "
+            "are filled via month‑of‑year fallback (no backcast). "
+            "For confidence intervals, choose --ci-mode additive or multiplicative. "
+            "Multiplicative scales bands with the level and collapses to 0 when the point is 0."
+        ),
     )
     csvp.add_argument("csv_path", help="Path to CSV with columns ds,y.")
     csvp.add_argument(
@@ -102,21 +133,31 @@ def _register_csv_subcommand(subparsers: argparse._SubParsersAction) -> None:
     csvp.add_argument(
         "--full-year-output",
         action="store_true",
-        help="Write 12 months (actuals where known + forecasts for missing) to CSV/plot/Excel.",
+        help=(
+            "Write 12 months (actuals where known + forecasts for missing) to CSV/plot/Excel. "
+            "Note: early‑FY missing months are filled via month‑of‑year fallback (no backcast)."
+        ),
     )
     csvp.add_argument(
         "--ci-mode",
         choices=["additive", "multiplicative"],
         default=None,
-        help="Confidence interval residual mode for bootstrap CI.",
+        help=(
+            "Confidence interval residual mode for bootstrap CI. "
+            "additive = y_draw = point + residual (absolute errors). "
+            "multiplicative = y_draw = point × (1 + r), where r = (y − ŷ)/|y|; "
+            "bands scale with the level and collapse to 0 when point=0 (recommended for non‑negative series)."
+        ),
     )
     csvp.add_argument(
         "--full-year-model-fills",
         choices=["actual", "blank", "model"],
         default=None,
-        help="How to fill per-model columns in full-year output for months with actuals: "
-        "'actual' (fill with actuals), 'blank' (leave blank), 'model' (keep model predictions; "
-        "accepted for future compatibility).",
+        help=(
+            "How to fill per-model columns in full-year output for months with actuals: "
+            "'actual' (fill with actuals), 'blank' (leave blank), 'model' (accepted for future compatibility; "
+            "currently behaves like 'blank' and prints a one-time notice)."
+        ),
     )
     csvp.add_argument(
         "--calibrate-from",
@@ -199,13 +240,20 @@ def _handle_csv(args: argparse.Namespace) -> int:
         cfg.residual_ci_error_mode = args.ci_mode
 
     # Full-year per-model fill behavior for months with actuals
+    model_fills_notice_printed = False
     if args.full_year_model_fills:
         # Map CLI to config. Current pipeline supports 'actual' and 'blank'.
         if args.full_year_model_fills == "actual":
             cfg.write_model_actuals_in_full_year = True
         elif args.full_year_model_fills in ("blank", "model"):
-            # 'model' accepted for future compatibility; presently treated as blank
             cfg.write_model_actuals_in_full_year = False
+            # Print a one-time note when 'model' is specified (forward compatibility).
+            if args.full_year_model_fills == "model" and not model_fills_notice_printed:
+                print(
+                    "[Notice] --full-year-model-fills=model is accepted for forward compatibility; "
+                    "in this version it is treated as 'blank' (per-model columns for months with actuals are left blank)."
+                )
+                model_fills_notice_printed = True
         # Keep a breadcrumb for future enhancements in meta.json
         setattr(cfg, "full_year_model_fill_mode", args.full_year_model_fills)
 
@@ -229,6 +277,26 @@ def _handle_csv(args: argparse.Namespace) -> int:
     # Display annual summary
     annual, annual_l, annual_h = result.annual_summary()
     print(f"[Annual] {fy}: ${annual:.2f} (CI: ${annual_l:.2f} – ${annual_h:.2f})")
+
+    # Reminder of early-FY fallback behavior (printed only if helpful)
+    try:
+        # If some forecast-year months precede the last observed month, we already logged in the pipeline.
+        # Here we can add a brief reminder for CLI-only users.
+        last = pd.to_datetime(state.last_observed_date).normalize()
+        last_month_start = pd.to_datetime(f"{last.year}-{int(last.month):02d}-01")
+        missing = [
+            int(m) for m, v in state.seasonal_pivot_all[fy].items() if pd.isna(v)
+        ]
+        needed_dates = pd.DatetimeIndex(
+            [pd.to_datetime(f"{fy}-{m:02d}-01") for m in missing], name="ds"
+        ).sort_values()
+        if any(d < last_month_start for d in needed_dates):
+            print(
+                "[Info] Early‑FY missing months were filled via month‑of‑year fallback (no backcast). "
+                "See pipeline logs for details."
+            )
+    except Exception:
+        pass
 
     return 0
 
@@ -272,7 +340,11 @@ def build_parser() -> argparse.ArgumentParser:
     """
     p = argparse.ArgumentParser(
         prog="forecast",
-        description="Ensemble forecasting with optional extensions and business adapters.",
+        description=(
+            "Ensemble forecasting with optional extensions and business adapters. "
+            "Early‑FY missing months are filled via month‑of‑year fallback (no backcast). "
+            "For CIs, choose additive vs multiplicative based on residual behavior."
+        ),
     )
     subparsers = p.add_subparsers(dest="subcmd")
 

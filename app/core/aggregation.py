@@ -1,3 +1,4 @@
+# app/core/aggregation.py
 """
 Aggregation functionals for combining model forecasts into an ensemble.
 
@@ -19,6 +20,17 @@ Updates (2025-09-11)
   - coefficients() remains as true coefficients.
   - Added normalized_weights(mode="abs"|"softmax") for interpretability only
     (NOT the weights used during prediction). See method docstring.
+
+Enhancements (2025-09-11, hardened inference)
+---------------------------------------------
+- RidgeStackingFunctional and RandomTreesStackingFunctional:
+  - _build_imputed_matrix now detects and records "no-signal" rows that remain
+    non‑finite after all imputations. Stats fields added:
+        * rows_still_nan_after_impute
+        * pct_rows_still_nan_after_impute
+  - aggregate() avoids calling predict on rows that still contain NaNs; it falls
+    back to the row‑wise mean of the incoming predictions for those rows only and
+    logs concise diagnostics. The previous global fallback remains as a last resort.
 
 Existing features retained:
 - coefficients() optional method to inspect learned weights/coefficients
@@ -198,6 +210,8 @@ class RidgeStackingFunctional(AggregationFunctional):
       percent of cells imputed and percent of rows fully imputed (all NaN before
       imputation). We log at DEBUG and escalate to INFO if either exceeds 20% cells
       or 5% rows, respectively.
+    - We additionally record rows that remain non-finite after imputation and avoid
+      calling predict on those rows, falling back to row-wise mean for them only.
 
     Interpretability helper
     -----------------------
@@ -307,12 +321,14 @@ class RidgeStackingFunctional(AggregationFunctional):
         - Reindex columns to training order (self._model_names)
         - Add any missing model columns filled with training means
         - Impute NaNs in present columns with training means
+        - As a secondary pass, fill remaining NaNs with per-row finite mean
         Returns (X, stats) or None if training order is unknown.
 
         stats keys:
           - cells_total, cells_imputed, pct_cells_imputed
           - rows_total, rows_fully_imputed, pct_rows_fully_imputed
           - missing_columns_added
+          - rows_still_nan_after_impute, pct_rows_still_nan_after_impute
         """
         if self._model_names is None:
             return None
@@ -346,6 +362,12 @@ class RidgeStackingFunctional(AggregationFunctional):
 
         # If we don't have means, nothing more to do
         if self._col_means_map is None:
+            # Detect remaining NaN rows (no-signal rows)
+            still_nan_rows = int(np.sum(~np.all(np.isfinite(X), axis=1)))
+            stats["rows_still_nan_after_impute"] = float(still_nan_rows)
+            stats["pct_rows_still_nan_after_impute"] = (
+                float(still_nan_rows / rows_total) if rows_total > 0 else 0.0
+            )
             return X, stats
 
         # Build vector of means in training order
@@ -362,6 +384,13 @@ class RidgeStackingFunctional(AggregationFunctional):
                 row_means = np.nanmean(X, axis=1)
                 r_idx, _ = np.where(still_nan)
                 X[still_nan] = row_means[r_idx]
+
+        # Detect rows that remain non-finite (no signal even after all passes)
+        rows_still_nan_after = int(np.sum(~np.all(np.isfinite(X), axis=1)))
+        stats["rows_still_nan_after_impute"] = float(rows_still_nan_after)
+        stats["pct_rows_still_nan_after_impute"] = (
+            float(rows_still_nan_after / rows_total) if rows_total > 0 else 0.0
+        )
         return X, stats
 
     def _log_imputation_stats(self, stats: Dict[str, float]) -> None:
@@ -371,11 +400,16 @@ class RidgeStackingFunctional(AggregationFunctional):
         self._last_imputation_stats = stats
         pct_cells = stats.get("pct_cells_imputed", 0.0)
         pct_rows = stats.get("pct_rows_fully_imputed", 0.0)
-        lvl = logging.INFO if (pct_cells >= 0.20 or pct_rows >= 0.05) else logging.DEBUG
+        rows_still_nan = stats.get("rows_still_nan_after_impute", 0.0)
+        lvl = (
+            logging.INFO
+            if (pct_cells >= 0.20 or pct_rows >= 0.05 or rows_still_nan > 0.0)
+            else logging.DEBUG
+        )
         logger.log(
             lvl,
             "RidgeStacking: imputed %.1f%% cells (%d/%d), %.1f%% rows fully imputed (%d/%d), "
-            "missing_columns_added=%d",
+            "missing_columns_added=%d, rows_still_nan_after_impute=%d",
             100.0 * pct_cells,
             int(stats.get("cells_imputed", 0)),
             int(stats.get("cells_total", 0)),
@@ -383,6 +417,7 @@ class RidgeStackingFunctional(AggregationFunctional):
             int(stats.get("rows_fully_imputed", 0)),
             int(stats.get("rows_total", 0)),
             int(stats.get("missing_columns_added", 0)),
+            int(rows_still_nan),
         )
 
     def aggregate(self, M: pd.DataFrame) -> pd.Series:
@@ -397,28 +432,51 @@ class RidgeStackingFunctional(AggregationFunctional):
         X, stats = built
         self._log_imputation_stats(stats)
 
-        # If every row remains NaN (e.g., no columns and no means), fallback
+        # If everything remains non-finite (degenerate), fallback
         if not np.any(np.isfinite(X)):
             return M.mean(axis=1, skipna=True)
 
-        # If the model isn't fitted, fallback to row-wise mean of available predictions
+        # Row-level handling: predict only on rows that are fully finite
+        good_rows = np.all(np.isfinite(X), axis=1)
+        if not np.any(good_rows):
+            # No row is fully finite after imputation → global fallback
+            return M.mean(axis=1, skipna=True)
+
+        # Prepare output vector with NaNs, fill good rows with model predictions
+        preds = np.full(X.shape[0], np.nan, dtype=float)
+
+        # If the model isn't fitted, fallback to row-wise mean
         if self._model is None and self._w is None:
             return M.mean(axis=1, skipna=True)
 
-        # Predict using the appropriate fitted variant
         if self._model is not None:
-            preds = self._model.predict(X)
-            return pd.Series(preds, index=M.index, dtype=float)
+            try:
+                preds[good_rows] = self._model.predict(X[good_rows])
+            except Exception:
+                # As a safety valve, revert to global fallback if predict fails
+                return M.mean(axis=1, skipna=True)
+        else:
+            # Non-negative NNLS path
+            assert (
+                self._w is not None
+                and self._x_mean is not None
+                and self._intercept is not None
+                and self._model_names is not None
+            )
+            Xc = X[good_rows] - self._x_mean
+            preds[good_rows] = (Xc @ self._w) + self._intercept
 
-        # Non-negative NNLS path
-        assert (
-            self._w is not None
-            and self._x_mean is not None
-            and self._intercept is not None
-            and self._model_names is not None
-        )
-        Xc = X - self._x_mean
-        preds = (Xc @ self._w) + self._intercept
+        # For rows that still contain NaN features, apply per-row mean fallback on incoming predictions
+        bad_rows = ~good_rows
+        if np.any(bad_rows):
+            row_means = M.mean(axis=1, skipna=True).values.astype(float)
+            preds[bad_rows] = row_means[bad_rows]
+            logger.info(
+                "RidgeStacking: %d row(s) contained non-finite features after imputation; "
+                "applied row-wise mean fallback for those rows.",
+                int(np.sum(bad_rows)),
+            )
+
         return pd.Series(preds, index=M.index, dtype=float)
 
     def coefficients(self) -> Optional[Dict[str, float]]:
@@ -498,6 +556,12 @@ class RandomTreesStackingFunctional(AggregationFunctional):
       trained forest operate on consistent features.
     - Emit imputation diagnostics at DEBUG, with INFO escalation thresholds
       identical to RidgeStackingFunctional.
+
+    Hardened behavior (2025-09-11)
+    ------------------------------
+    - Detect rows that remain non-finite after imputation, avoid predict() on
+      those rows, and apply per-row mean fallback just for them. Record stats:
+        * rows_still_nan_after_impute, pct_rows_still_nan_after_impute
     """
 
     n_estimators: int = 200
@@ -577,6 +641,11 @@ class RandomTreesStackingFunctional(AggregationFunctional):
         }
 
         if self._col_means_map is None:
+            rows_still_nan_after = int(np.sum(~np.all(np.isfinite(X), axis=1)))
+            stats["rows_still_nan_after_impute"] = float(rows_still_nan_after)
+            stats["pct_rows_still_nan_after_impute"] = (
+                float(rows_still_nan_after / rows_total) if rows_total > 0 else 0.0
+            )
             return X, stats
 
         means_vec = np.array(
@@ -590,17 +659,28 @@ class RandomTreesStackingFunctional(AggregationFunctional):
                 row_means = np.nanmean(X, axis=1)
                 r_idx, _ = np.where(still_nan)
                 X[still_nan] = row_means[r_idx]
+
+        rows_still_nan_after = int(np.sum(~np.all(np.isfinite(X), axis=1)))
+        stats["rows_still_nan_after_impute"] = float(rows_still_nan_after)
+        stats["pct_rows_still_nan_after_impute"] = (
+            float(rows_still_nan_after / rows_total) if rows_total > 0 else 0.0
+        )
         return X, stats
 
     def _log_imputation_stats(self, stats: Dict[str, float]) -> None:
         self._last_imputation_stats = stats
         pct_cells = stats.get("pct_cells_imputed", 0.0)
         pct_rows = stats.get("pct_rows_fully_imputed", 0.0)
-        lvl = logging.INFO if (pct_cells >= 0.20 or pct_rows >= 0.05) else logging.DEBUG
+        rows_still_nan = stats.get("rows_still_nan_after_impute", 0.0)
+        lvl = (
+            logging.INFO
+            if (pct_cells >= 0.20 or pct_rows >= 0.05 or rows_still_nan > 0.0)
+            else logging.DEBUG
+        )
         logger.log(
             lvl,
             "RandomTreesStacking: imputed %.1f%% cells (%d/%d), %.1f%% rows fully imputed (%d/%d), "
-            "missing_columns_added=%d",
+            "missing_columns_added=%d, rows_still_nan_after_impute=%d",
             100.0 * pct_cells,
             int(stats.get("cells_imputed", 0)),
             int(stats.get("cells_total", 0)),
@@ -608,6 +688,7 @@ class RandomTreesStackingFunctional(AggregationFunctional):
             int(stats.get("rows_fully_imputed", 0)),
             int(stats.get("rows_total", 0)),
             int(stats.get("missing_columns_added", 0)),
+            int(rows_still_nan),
         )
 
     def aggregate(self, M: pd.DataFrame) -> pd.Series:
@@ -625,7 +706,28 @@ class RandomTreesStackingFunctional(AggregationFunctional):
         if self._model is None:
             return M.mean(axis=1, skipna=True)
 
-        preds = self._model.predict(X)
+        # Predict only on rows that are fully finite
+        good_rows = np.all(np.isfinite(X), axis=1)
+        if not np.any(good_rows):
+            return M.mean(axis=1, skipna=True)
+
+        preds = np.full(X.shape[0], np.nan, dtype=float)
+        try:
+            preds[good_rows] = self._model.predict(X[good_rows])
+        except Exception:
+            return M.mean(axis=1, skipna=True)
+
+        # Row-wise mean fallback for bad rows
+        bad_rows = ~good_rows
+        if np.any(bad_rows):
+            row_means = M.mean(axis=1, skipna=True).values.astype(float)
+            preds[bad_rows] = row_means[bad_rows]
+            logger.info(
+                "RandomTreesStacking: %d row(s) contained non-finite features after imputation; "
+                "applied row-wise mean fallback for those rows.",
+                int(np.sum(bad_rows)),
+            )
+
         return pd.Series(preds, index=M.index, dtype=float)
 
     # Tree ensembles don't expose linear weights meaningfully; return None

@@ -1,3 +1,4 @@
+# app/selection/aggregator_select.py
 """
 Champion–Challenger selection for aggregation functionals.
 
@@ -20,20 +21,10 @@ Enhancements (2025-09-11)
   tail residual variance. Candidates below the min_models_covered constraint are
   disqualified with a reason recorded on the score.
 
-Existing features
------------------
-- tie_breaker_weight: configurable scale for the tail residual variance penalty
-  to prefer more stable candidates when scores tie.
-- min_models_covered: minimum average fraction of models with finite predictions
-  across tail rows (0.0–1.0). Set to 0.0 to disable.
-
-Assumptions
------------
-- OOFBundle includes:
-    X: (n_samples x n_models)
-    y: (n_samples,)
-    oof_df: DataFrame with index 'ds' and columns per-model predictions + 'actual'
-- tail_df: slice of oof_df for the last L months available (chronological order)
+Additional hardening (2025-09-11)
+---------------------------------
+- Add a defensive alignment check and warning if len(oof_df) != X.shape[0].
+  This guards against future mismatches between OOF arrays and the DataFrame.
 """
 
 from __future__ import annotations
@@ -41,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, List, Any, Optional
 
+import logging
 import numpy as np
 import pandas as pd
 
@@ -53,6 +45,8 @@ from ..core.aggregation import (
     RandomTreesStackingFunctional,
 )
 from ..core.online_weights import OnlineInverseErrorWeightsFunctional
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -252,6 +246,17 @@ class ChampionChallengerSelector:
         oof_df: pd.DataFrame,
         tail_df: pd.DataFrame,
     ) -> SelectionResult:
+        # Defensive alignment check
+        n_arr = int(X.shape[0])
+        n_df = int(len(oof_df)) if oof_df is not None else 0
+        if oof_df is None or n_df != n_arr:
+            logger.warning(
+                "ChampionChallengerSelector: length mismatch between OOF arrays and oof_df "
+                "(X.shape[0]=%d, len(oof_df)=%d). Proceeding best-effort.",
+                n_arr,
+                n_df,
+            )
+
         scores: List[CandidateScore] = []
 
         # Prepare convenient frames for the full OOF block (reference evaluation).
