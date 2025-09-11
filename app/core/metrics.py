@@ -8,11 +8,15 @@ This module exposes:
 
 Fixes
 -----
-- `mape`: ignores zero-actual positions, and divides by (|a| + eps) to keep
-  results robust (prevents borderline equality in tests).
-- `mase`: when the naïve MAE is ~0 (e.g., perfect naïve), fall back to the
-  canonical scale = mean absolute first-difference of `actual`, so MASE
-  remains finite and meaningful.
+- smape: now ignores positions where either actual or forecast is non‑finite
+  (NaN/inf); returns NaN only when there is no finite overlap. This makes
+  SMAPE robust to partial‑history gaps while preserving semantics.
+- mape: ignores zero‑actual positions, divides by (|a| + eps) for robustness,
+  and now also drops positions where either actual or forecast is non‑finite.
+- mase: masks out non‑finite positions consistently before computing MAE terms.
+  When the naïve MAE over the masked slice is ~0 (e.g., perfect naïve), fall
+  back to the canonical scale = mean absolute first‑difference of the masked
+  actuals so MASE remains finite and meaningful.
 """
 
 from __future__ import annotations
@@ -25,12 +29,35 @@ def smape(a: Iterable[float], f: Iterable[float], eps: float = 1e-9) -> float:
     """
     Symmetric Mean Absolute Percentage Error.
 
-    Robust when actuals or forecasts approach zero.
+    Behavior
+    --------
+    - Robust to values near zero through an `eps` stabilizer in the denominator.
+    - Ignores positions where either `actual` or `forecast` is non‑finite
+      (NaN/inf). Returns NaN only if no finite overlap exists.
+
+    Parameters
+    ----------
+    a : Iterable[float]
+        Actual values.
+    f : Iterable[float]
+        Forecast values.
+    eps : float
+        Small constant added to the denominator for numerical stability.
+
+    Returns
+    -------
+    float
+        SMAPE in [0, +inf) or NaN when there is no finite overlap.
     """
     a_arr = np.array(a, dtype=float)
     f_arr = np.array(f, dtype=float)
-    denom = np.abs(a_arr) + np.abs(f_arr) + eps
-    return float(np.mean(2.0 * np.abs(f_arr - a_arr) / denom))
+    mask = np.isfinite(a_arr) & np.isfinite(f_arr)
+    if not np.any(mask):
+        return float("nan")
+    a_m = a_arr[mask]
+    f_m = f_arr[mask]
+    denom = np.abs(a_m) + np.abs(f_m) + eps
+    return float(np.mean(2.0 * np.abs(f_m - a_m) / denom))
 
 
 def mape(a: Iterable[float], f: Iterable[float], eps: float = 1e-9) -> float:
@@ -40,15 +67,23 @@ def mape(a: Iterable[float], f: Iterable[float], eps: float = 1e-9) -> float:
     Rules
     -----
     - Positions where |actual| <= eps are ignored.
+    - Positions where either `actual` or `forecast` is non‑finite are ignored.
     - For retained positions, divide by (|actual| + eps) for robustness.
+
+    Returns
+    -------
+    float
+        MAPE in [0, +inf) or NaN when there is no evaluable overlap.
     """
     a_arr = np.array(a, dtype=float)
     f_arr = np.array(f, dtype=float)
-    mask = np.abs(a_arr) > eps
+    mask = (np.abs(a_arr) > eps) & np.isfinite(a_arr) & np.isfinite(f_arr)
     if not np.any(mask):
         return float("nan")
-    denom = np.abs(a_arr[mask]) + eps
-    return float(np.mean(np.abs(f_arr[mask] - a_arr[mask]) / denom))
+    a_m = a_arr[mask]
+    f_m = f_arr[mask]
+    denom = np.abs(a_m) + eps
+    return float(np.mean(np.abs(f_m - a_m) / denom))
 
 
 def mase(
@@ -60,19 +95,39 @@ def mase(
     """
     Mean Absolute Scaled Error.
 
-    If the provided naïve MAE is (near) zero, fall back to the canonical MASE
-    scale: mean absolute first-difference of `actual`.
+    Behavior
+    --------
+    - Computes MASE over positions where all three series (actual, forecast,
+      naive_forecast) are finite.
+    - If the provided naïve MAE over the masked slice is (near) zero, falls
+      back to the canonical MASE scale: mean absolute first‑difference of the
+      masked `actual` array (provided the masked length >= 2). Returns NaN if
+      there is no evaluable overlap after masking or the scale is degenerate.
+
+    Returns
+    -------
+    float
+        MASE >= 0 or NaN when undefined.
     """
     a_arr = np.array(actual, dtype=float)
     f_arr = np.array(forecast, dtype=float)
     n_arr = np.array(naive_forecast, dtype=float)
 
-    mae_f = float(np.mean(np.abs(a_arr - f_arr)))
-    mae_naive = float(np.mean(np.abs(a_arr - n_arr)))
+    mask = np.isfinite(a_arr) & np.isfinite(f_arr) & np.isfinite(n_arr)
+    if not np.any(mask):
+        return float("nan")
+
+    a_m = a_arr[mask]
+    f_m = f_arr[mask]
+    n_m = n_arr[mask]
+
+    mae_f = float(np.mean(np.abs(a_m - f_m)))
+    mae_naive = float(np.mean(np.abs(a_m - n_m)))
 
     if mae_naive <= eps:
-        if a_arr.size >= 2:
-            scale = float(np.mean(np.abs(np.diff(a_arr))))
+        # Canonical scale: mean absolute first difference of actuals (masked slice)
+        if a_m.size >= 2:
+            scale = float(np.mean(np.abs(np.diff(a_m))))
         else:
             scale = 0.0
         if scale <= eps:
@@ -85,6 +140,12 @@ def mase(
 def rmse(a: Iterable[float], f: Iterable[float]) -> float:
     """
     Root Mean Squared Error.
+
+    Notes
+    -----
+    - Positions where either `actual` or `forecast` is non‑finite will propagate
+      NaNs. For overlap-evaluations where inputs are pre-aligned and finite,
+      this is the desired behavior.
     """
     a_arr = np.array(a, dtype=float)
     f_arr = np.array(f, dtype=float)
@@ -97,6 +158,10 @@ def choose_weighting_metric(
     """
     Returns a callable that consumes (actual, forecast, naive) and computes an error.
     Name can be "SMAPE", "MAPE", or "COMPOSITE" (0.5*SMAPE + 0.5*MASE).
+
+    Notes
+    -----
+    - The returned functions inherit the robust masking behavior described above.
     """
 
     def metric_smape(a, f, n):

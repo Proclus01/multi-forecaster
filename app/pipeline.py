@@ -471,7 +471,13 @@ class EnsembleForecastOperator(ForecastOperator):
             df_lo["Ensemble"] = np.clip(lo_series.values, 0, None)
             df_hi["Ensemble"] = np.clip(hi_series.values, 0, None)
 
-        # Respect known actuals for any needed dates (defensive)
+        # Defensive: if an actual became available between "missing-months" detection
+        # and this write, overwrite all columns for that row (including per-model)
+        # with the actual value in df_fc/df_lo/df_hi to reflect ground truth.
+        # Note: This is intentionally conservative and may surprise users expecting
+        # per-model identities to remain untouched for those months. The full-year
+        # frame (full_year_df) preserves model identities for known-actual months
+        # when `write_model_actuals_in_full_year=False`.
         for ds in df_fc.index:
             m = int(ds.month)
             actual = B.seasonal_pivot_all.at[m, fy]
@@ -495,7 +501,9 @@ class EnsembleForecastOperator(ForecastOperator):
         lo_mid = []
         # Per-model columns (mirror df_fc)
         model_cols = [
-            c for c in df_fc.columns if c not in ["Ensemble", "High_Midpoint", "Low_Midpoint"]
+            c
+            for c in df_fc.columns
+            if c not in ["Ensemble", "High_Midpoint", "Low_Midpoint"]
         ]
         for ds in fy_index:
             m = int(ds.month)
@@ -724,10 +732,20 @@ class ForecastPipeline:
         """
         os.makedirs(out_dir, exist_ok=True)
 
-        use_full_year = bool(self.config.write_full_year_output and F.full_year_df is not None)
+        use_full_year = bool(
+            self.config.write_full_year_output and F.full_year_df is not None
+        )
         df_fc_plot = F.full_year_df if use_full_year else F.df_fc
-        df_lo_plot = F.full_year_lo if (use_full_year and F.full_year_lo is not None) else F.df_lo
-        df_hi_plot = F.full_year_hi if (use_full_year and F.full_year_hi is not None) else F.df_hi
+        df_lo_plot = (
+            F.full_year_lo
+            if (use_full_year and F.full_year_lo is not None)
+            else F.df_lo
+        )
+        df_hi_plot = (
+            F.full_year_hi
+            if (use_full_year and F.full_year_hi is not None)
+            else F.df_hi
+        )
 
         plt.figure(figsize=(12, 6))
         plt.fill_between(
@@ -834,7 +852,10 @@ class ForecastPipeline:
             prev_mode = prev.get("ci_error_mode", None)
             cur_mode = self.config.residual_ci_error_mode
             if prev_mode == cur_mode:
-                if len(self.operator.residuals_all) < 10 and len(prev["residuals_all"]) > 0:
+                if (
+                    len(self.operator.residuals_all) < 10
+                    and len(prev["residuals_all"]) > 0
+                ):
                     self.operator.residuals_all = np.concatenate(
                         [prev["residuals_all"], self.operator.residuals_all]
                     )[-500:]
@@ -986,10 +1007,21 @@ class ForecastPipeline:
                 ]
 
                 # Select which frames to send to Excel (full-year optional)
-                use_full_year = bool(self.config.write_full_year_output and result.full_year_df is not None)
+                use_full_year = bool(
+                    self.config.write_full_year_output
+                    and result.full_year_df is not None
+                )
                 df_fc_for_excel = result.full_year_df if use_full_year else result.df_fc
-                df_lo_for_excel = result.full_year_lo if use_full_year and result.full_year_lo is not None else result.df_lo
-                df_hi_for_excel = result.full_year_hi if use_full_year and result.full_year_hi is not None else result.df_hi
+                df_lo_for_excel = (
+                    result.full_year_lo
+                    if use_full_year and result.full_year_lo is not None
+                    else result.df_lo
+                )
+                df_hi_for_excel = (
+                    result.full_year_hi
+                    if use_full_year and result.full_year_hi is not None
+                    else result.df_hi
+                )
 
                 model_cols = [
                     c
@@ -1033,6 +1065,10 @@ class ForecastPipeline:
                     "ridge_non_negative": self.config.ridge_non_negative,
                     "write_full_year_output": self.config.write_full_year_output,
                     "write_model_actuals_in_full_year": self.config.write_model_actuals_in_full_year,
+                    # Document current CLI option for future compatibility/audit
+                    "full_year_model_fill_mode": getattr(
+                        self.config, "full_year_model_fill_mode", None
+                    ),
                 },
                 dataset_fingerprint=store.dataset_fingerprint_from_tidy(
                     state.full_df_all

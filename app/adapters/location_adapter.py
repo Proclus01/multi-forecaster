@@ -13,7 +13,7 @@ This isolates any business-specific naming and rules from the open-source core.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict
 
@@ -42,7 +42,8 @@ class LocationDataAdapterConfig:
         when upstream systems encode "missing" as 0.0, while historical years
         contain valid zeros infrequently or never.
     """
-    forecast_year: int = datetime.utcnow().year
+
+    forecast_year: int = field(default_factory=lambda: datetime.utcnow().year)
     treat_zero_as_missing_in_forecast_year: bool = True
 
 

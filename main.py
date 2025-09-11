@@ -14,6 +14,8 @@ Enhancements (2025-09-11)
 - New flag --full-year-output to write 12 months (actuals + forecasts) to CSV/plot/Excel.
 - After a run completes, print a concise run summary including the aggregation functional
   and champion (when AUTO_CC is used).
+- New flag --aggregator-mode {FIXED,AUTO_CC} to explicitly select Champion–Challenger
+  vs a fixed aggregator from the CLI.
 
 Enhancements (Priority 2)
 -------------------------
@@ -83,7 +85,13 @@ def _register_csv_subcommand(subparsers: argparse._SubParsersAction) -> None:
             "RANDOM_TREES_STACKING",
             "ONLINE_INVERSE_ERROR",
         ],
-        help="Override the aggregation functional.",
+        help="Override the aggregation functional (only in FIXED mode).",
+    )
+    csvp.add_argument(
+        "--aggregator-mode",
+        choices=["FIXED", "AUTO_CC"],
+        default=None,
+        help="Aggregation mode: FIXED (use --aggregator) or AUTO_CC (Champion–Challenger).",
     )
     csvp.add_argument(
         "--models", nargs="+", default=None, help="Override the model list."
@@ -166,17 +174,31 @@ def _handle_csv(args: argparse.Namespace) -> int:
     )
 
     cfg = ForecastConfig(forecast_year=fy)
+
+    # Aggregation mode and functional selection
+    if args.aggregator_mode:
+        cfg.aggregator_mode = str(args.aggregator_mode)
     if args.aggregator:
-        cfg.aggregator_mode = "FIXED"
+        # Setting an aggregator implies FIXED mode unless the user explicitly asked for AUTO_CC.
         cfg.aggregator = str(args.aggregator)
+        if not args.aggregator_mode:
+            cfg.aggregator_mode = "FIXED"
+
+    # Models
     if args.models:
         cfg.models = list(args.models)
-    if args.no - excel if False else args.no_excel:
+
+    # Output controls
+    if args.no_excel:
         cfg.write_excel_results = False
     if args.full_year_output:
         cfg.write_full_year_output = True
+
+    # CI semantics
     if args.ci_mode:
         cfg.residual_ci_error_mode = args.ci_mode
+
+    # Full-year per-model fill behavior for months with actuals
     if args.full_year_model_fills:
         # Map CLI to config. Current pipeline supports 'actual' and 'blank'.
         if args.full_year_model_fills == "actual":
@@ -184,8 +206,9 @@ def _handle_csv(args: argparse.Namespace) -> int:
         elif args.full_year_model_fills in ("blank", "model"):
             # 'model' accepted for future compatibility; presently treated as blank
             cfg.write_model_actuals_in_full_year = False
-        # Keep a breadcrumb for future enhancements
+        # Keep a breadcrumb for future enhancements in meta.json
         setattr(cfg, "full_year_model_fill_mode", args.full_year_model_fills)
+
     if args.calibrate_from is not None:
         setattr(cfg, "calibrate_from_year", int(args.calibrate_from))
 
