@@ -1,32 +1,11 @@
-# app/io/exporters.py
-"""
-Writers/exporters for forecast artifacts (Excel workbook).
-
-Enhancements
-------------
-- base_dir: new parameter to place the workbook under the chosen output root
-  (e.g., save_dir from the pipeline). Defaults to "forecasts" for backward compatibility.
-- Optional 'notes' block appended below the annual summary (e.g., champion/leaderboard).
-- Freeze panes (header row + first column) for better UX.
-- Autosize columns based on content.
-
-Notes (2025-09-11)
-------------------
-- This writer is agnostic to "full-year" vs "missing-only" content. The pipeline
-  selects which DataFrames to pass (full-year or missing-only). The writer simply
-  renders what it receives.
-- The 'notes' field may contain multiple lines; each is appended as a separate row.
-- Values are coerced to float for numeric fields; downstream Excel may display
-  'nan' strings for missing values. If you prefer blanks, customize here by
-  replacing float(np.nan) with "" for presentation-only changes.
-"""
-
 from __future__ import annotations
 
 import os
+import calendar
 from dataclasses import dataclass
 from typing import List, Optional
 
+import numpy as np
 import pandas as pd
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image as XLImage
@@ -45,10 +24,37 @@ class ExcelResultsWriter:
         Root directory for the workbook. Defaults to "forecasts" to preserve
         legacy behavior. The pipeline should pass its save_dir here so all
         artifacts live under a single root.
+    write_blank_for_nan : bool
+        If True, write blank cells (None) instead of the string "nan" when values
+        are missing. This improves presentation in Excel.
+    include_month_name : bool
+        If True, add a MonthName column (e.g., "Jan", "Feb") after the Month number.
+        Header is adjusted automatically.
     """
 
     forecast_year: int
     base_dir: str = "forecasts"
+    write_blank_for_nan: bool = False
+    include_month_name: bool = False
+
+    def _wb_path(self) -> str:
+        return os.path.join(self.base_dir, f"{self.forecast_year}_results.xlsx")
+
+    @staticmethod
+    def _cell_value(x: float | int | None, write_blank_for_nan: bool) -> float | int | None:
+        """
+        Convert value to a cell content honoring blank preference for NaN.
+        Return None to produce an empty cell in Excel.
+        """
+        if x is None:
+            return None if write_blank_for_nan else x
+        try:
+            xf = float(x)
+        except Exception:
+            return x
+        if np.isnan(xf):
+            return None if write_blank_for_nan else xf
+        return xf
 
     def write(
         self,
@@ -73,6 +79,7 @@ class ExcelResultsWriter:
             Desired sheet name (will be truncated/deduped to satisfy Excel's 31-char limit).
         header : List[str]
             Column headers for the leading columns (Month, Ensemble, HighMidpoint, LowMidpoint, Low, High).
+            If include_month_name=True, a "MonthName" column is inserted after "Month".
         df_fc : pd.DataFrame
             Point forecasts (including 'Ensemble' and per-model columns).
         df_lo : pd.DataFrame
@@ -88,7 +95,7 @@ class ExcelResultsWriter:
         notes : Optional[str]
             Optional multi-line text block appended for audit details (champion, leaderboard, etc.).
         """
-        wb_path = os.path.join(self.base_dir, f"{self.forecast_year}_results.xlsx")
+        wb_path = self._wb_path()
         os.makedirs(os.path.dirname(wb_path), exist_ok=True)
 
         if os.path.exists(wb_path):
@@ -113,25 +120,40 @@ class ExcelResultsWriter:
         else:
             ws = wb.create_sheet(title=name)
 
-        # Header
-        ws.append(header + model_cols)
+        # Header (optionally insert MonthName)
+        effective_header = list(header)
+        if self.include_month_name and "Month" in effective_header:
+            mi = effective_header.index("Month") + 1
+            effective_header.insert(mi, "MonthName")
+
+        ws.append(effective_header + model_cols)
 
         # Rows
         for ds in df_fc.index:
             month_num = int(pd.to_datetime(ds).month)
-            row = [
+            # Month name (short form)
+            month_name = calendar.month_abbr[month_num]
+            base_cols: List[float | int | None] = [
                 month_num,
-                float(df_fc.loc[ds, "Ensemble"]),
-                float(df_fc.loc[ds, "High_Midpoint"]),
-                float(df_fc.loc[ds, "Low_Midpoint"]),
-                float(df_lo.loc[ds, "Ensemble"]),
-                float(df_hi.loc[ds, "Ensemble"]),
-            ] + [float(df_fc.loc[ds, c]) for c in model_cols]
-            ws.append(row)
+                self._cell_value(df_fc.loc[ds, "Ensemble"], self.write_blank_for_nan),
+                self._cell_value(df_fc.loc[ds, "High_Midpoint"], self.write_blank_for_nan),
+                self._cell_value(df_fc.loc[ds, "Low_Midpoint"], self.write_blank_for_nan),
+                self._cell_value(df_lo.loc[ds, "Ensemble"], self.write_blank_for_nan),
+                self._cell_value(df_hi.loc[ds, "Ensemble"], self.write_blank_for_nan),
+            ]
+            if self.include_month_name:
+                # Insert MonthName right after Month number
+                base_cols.insert(1, month_name)
+
+            model_vals = [
+                self._cell_value(df_fc.loc[ds, c], self.write_blank_for_nan) for c in model_cols
+            ]
+            ws.append(base_cols + model_vals)
 
         # Annual summary and optional notes
         ws.append([])
-        ws.append([f"Annual: ${annual:.2f} (CI: ${annual_l:.2f} - ${annual_h:.2f})"])
+        summary_line = f"Annual: ${annual:.2f} (CI: ${annual_l:.2f} - ${annual_h:.2f})"
+        ws.append([summary_line])
         if notes:
             ws.append([])
             for line in notes.splitlines():

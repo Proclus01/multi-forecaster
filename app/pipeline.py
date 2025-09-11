@@ -15,7 +15,7 @@ New in this version
 Updates (2025-09-11)
 --------------------
 - Full-year roll-up:
-  * EnsembleForecastOperator.forecast now constructs 12-month full-year frames that
+  * EnsembleForecastOperator.forecast constructs 12-month full-year frames that
     combine actuals (where known) with forecasts for missing months. It computes
     annual_total/low/high on ForecastResult.
   * ForecastPipeline can output full-year CSV/plot/Excel when
@@ -24,7 +24,18 @@ Updates (2025-09-11)
   * Pipeline passes a human-readable notes block (aggregation mode, selected functional,
     champion, and leaderboard top-K) to ExcelResultsWriter.write(..., notes=...).
 - Defaults aging:
-  * ForecastConfig.forecast_year now defaults to the current UTC year via default_factory.
+  * ForecastConfig.forecast_year defaults to the current UTC year via default_factory.
+
+Enhancements (2025-09-11, this refactor)
+----------------------------------------
+- Multiplicative CI residuals:
+  * When residual_ci_error_mode == "multiplicative", residuals are computed and stored
+    as relative deviations r = (y - ŷ) / max(|y|, eps) during operator.fit; the CI
+    estimator then applies y_draw = point * (1 + r).
+- Full-year per-model fills:
+  * New config flag write_model_actuals_in_full_year controls whether per-model columns
+    in full_year_df are filled with the actual for months with known actuals (True,
+    backward-compatible) or left as NaN (False) to preserve model identities.
 """
 
 from __future__ import annotations
@@ -105,7 +116,7 @@ class ForecastConfig:
     ] = "BLEND"
     blend_ratio: float = 0.5
     ridge_alphas: List[float] = field(default_factory=lambda: [0.1, 1.0, 10.0])
-    ridge_non_negative: bool = False  # New: opt-in non-negative linear stacking
+    ridge_non_negative: bool = False  # Opt-in non-negative linear stacking
     rf_n_estimators: int = 200
     rf_max_depth: Optional[int] = None
     rf_min_samples_leaf: int = 2
@@ -126,7 +137,7 @@ class ForecastConfig:
     overfit_abs_tol: float = 0.05
     overfit_min_tail_months: int = 3
     complexity_penalty: float = 0.02
-    stability_tie_breaker_weight: float = 0.001  # New: weight on tail residual variance
+    stability_tie_breaker_weight: float = 0.001
     top_k_challengers: int = 2
 
     # CI and bootstrap
@@ -153,7 +164,7 @@ class ForecastConfig:
     np_quantiles: List[float] = field(default_factory=lambda: [0.05, 0.5, 0.95, 0.99])
     np_fallback_ci_pct: float = 0.20  # ±p% band when NP quantiles missing
 
-    # Month-of-year fallback behavior for NaN patches (planned wiring in ModelController)
+    # Month-of-year fallback behavior for NaN patches
     month_fallback_stat: Literal["mean", "median"] = "mean"
 
     # Parallelism (joblib)
@@ -165,8 +176,10 @@ class ForecastConfig:
 
     # Output
     write_excel_results: bool = True
-    # New: write full-year (12 months) rows into artifacts (CSV/plot/Excel)
+    # Write full-year (12 months) rows into artifacts (CSV/plot/Excel)
     write_full_year_output: bool = False
+    # New: control per-model columns in full-year for months with actuals
+    write_model_actuals_in_full_year: bool = True
 
 
 def _build_fixed_aggregator(cfg: ForecastConfig) -> AggregationFunctional:
@@ -224,6 +237,11 @@ class EnsembleForecastOperator(ForecastOperator):
     def fit(self, B: SeriesState) -> "EnsembleForecastOperator":
         """
         Fit constituent models, compute OOF residuals, and select/fit the aggregation functional.
+
+        Multiplicative CI mode:
+            If cfg.residual_ci_error_mode == "multiplicative", we compute and store
+            relative residuals r = (y - ŷ) / max(|y|, eps); otherwise we store
+            additive residuals e = y - ŷ.
         """
         from .models.controller import OOFBundle  # local import for type hints
 
@@ -285,6 +303,7 @@ class EnsembleForecastOperator(ForecastOperator):
                     "flagged_overfit": s.flagged_overfit,
                     "tail_resid_var": s.tail_resid_var,
                     "avg_model_coverage": s.avg_model_coverage,
+                    "disqualified_reason": s.disqualified_reason,
                 }
                 for s in sel.leaderboard
             ]
@@ -299,7 +318,13 @@ class EnsembleForecastOperator(ForecastOperator):
         if bundle.X.shape[0] > 0:
             M_df = pd.DataFrame(bundle.X, columns=self.models.model_names)
             ens_oof = self.functional.aggregate(M_df).values
-            residuals = bundle.y - ens_oof
+            if self.cfg.residual_ci_error_mode == "multiplicative":
+                # Relative residuals r = (y - ŷ) / |y|
+                denom = np.maximum(np.abs(bundle.y), 1e-9)
+                residuals = (bundle.y - ens_oof) / denom
+            else:
+                # Additive residuals e = y - ŷ
+                residuals = bundle.y - ens_oof
         else:
             residuals = np.array([], dtype=float)
 
@@ -337,6 +362,11 @@ class EnsembleForecastOperator(ForecastOperator):
         if self.leaderboard:
             self.logger.info("Champion–Challenger leaderboard (penalized_score asc):")
             for r in self.leaderboard[: self.cfg.top_k_challengers + 1]:
+                mark = ""
+                if r.get("disqualified_reason"):
+                    mark = f"DISQ({r['disqualified_reason']})"
+                elif r.get("flagged_overfit"):
+                    mark = "OVERFIT!"
                 self.logger.info(
                     " - %s gap=%.4f tail=%.4f oof=%.4f penalized=%.4f %s",
                     r["name"],
@@ -344,7 +374,7 @@ class EnsembleForecastOperator(ForecastOperator):
                     r["tail_smape"],
                     r["oof_smape"],
                     r["penalized_score"],
-                    "OVERFIT!" if r["flagged_overfit"] else "",
+                    mark,
                 )
 
         return self
@@ -475,8 +505,11 @@ class EnsembleForecastOperator(ForecastOperator):
                 ens_val = float(actual)
                 hi_mid_val = ens_val
                 lo_mid_val = ens_val
-                # Per-model: fill with actual for interpretability
-                model_vals = {c: ens_val for c in model_cols}
+                if self.cfg.write_model_actuals_in_full_year:
+                    model_vals = {c: ens_val for c in model_cols}
+                else:
+                    # Preserve model identities: leave NaN for actual months
+                    model_vals = {c: float("nan") for c in model_cols}
             else:
                 # Missing month, use forecast
                 if ds in df_fc.index:
@@ -656,6 +689,7 @@ class ForecastPipeline:
                 row_df = pd.DataFrame(
                     [model_point], index=[pd.to_datetime(f"{y}-{m:02d}-01")]
                 )
+                # Note: we keep the functional as-is; this is a quick diagnostic
                 ens = float(functional.aggregate(row_df).iloc[0])
 
                 actual = float(ser.at[m])
@@ -795,17 +829,21 @@ class ForecastPipeline:
 
         # Train operator and optionally merge past residual pools to stabilize CIs
         self.operator.fit(state)
+        # Only merge previous residuals if CI modes match to avoid mixing residual definitions
         if prev and isinstance(prev.get("residuals_all"), np.ndarray):
-            if len(self.operator.residuals_all) < 10 and len(prev["residuals_all"]) > 0:
-                self.operator.residuals_all = np.concatenate(
-                    [prev["residuals_all"], self.operator.residuals_all]
-                )[-500:]
-            if prev.get("residuals_by_month"):
-                for m in range(1, 13):
-                    old = np.array(prev["residuals_by_month"].get(m, []))
-                    cur = np.array(self.operator.residuals_by_month.get(m, []))
-                    if len(cur) < 3 and len(old) > 0:
-                        self.operator.residuals_by_month[m] = old
+            prev_mode = prev.get("ci_error_mode", None)
+            cur_mode = self.config.residual_ci_error_mode
+            if prev_mode == cur_mode:
+                if len(self.operator.residuals_all) < 10 and len(prev["residuals_all"]) > 0:
+                    self.operator.residuals_all = np.concatenate(
+                        [prev["residuals_all"], self.operator.residuals_all]
+                    )[-500:]
+                if prev.get("residuals_by_month"):
+                    for m in range(1, 13):
+                        old = np.array(prev["residuals_by_month"].get(m, []))
+                        cur = np.array(self.operator.residuals_by_month.get(m, []))
+                        if len(cur) < 3 and len(old) > 0:
+                            self.operator.residuals_by_month[m] = old
 
         # Warm-start OnlineInverseError weights if previous state used it
         if prev:
@@ -922,11 +960,15 @@ class ForecastPipeline:
             if self.operator.leaderboard:
                 notes_lines.append("Leaderboard (penalized_score asc):")
                 for r in self.operator.leaderboard[: self.config.top_k_challengers + 1]:
+                    mark = ""
+                    if r.get("disqualified_reason"):
+                        mark = f"DISQ({r['disqualified_reason']})"
+                    elif r.get("flagged_overfit"):
+                        mark = "OVERFIT!"
                     notes_lines.append(
                         f" - {r['name']} penalized={r['penalized_score']:.4f} "
                         f"tail={r['tail_smape']:.4f} oof={r['oof_smape']:.4f} "
-                        f"gap={r['generalization_gap']:.4f} "
-                        f"{'OVERFIT!' if r['flagged_overfit'] else ''}"
+                        f"gap={r['generalization_gap']:.4f} {mark}"
                     )
             notes = "\n".join(notes_lines) if notes_lines else None
 
@@ -990,6 +1032,7 @@ class ForecastPipeline:
                     "residual_ci_similar_month_pool": self.config.residual_ci_similar_month_pool,
                     "ridge_non_negative": self.config.ridge_non_negative,
                     "write_full_year_output": self.config.write_full_year_output,
+                    "write_model_actuals_in_full_year": self.config.write_model_actuals_in_full_year,
                 },
                 dataset_fingerprint=store.dataset_fingerprint_from_tidy(
                     state.full_df_all
@@ -1017,6 +1060,8 @@ class ForecastPipeline:
                 )(),
                 "champion_spec": self.operator.champion_spec,
                 "leaderboard": self.operator.leaderboard,
+                # Track CI residual mode to guard cross-mode merges later
+                "ci_error_mode": self.config.residual_ci_error_mode,
             }
 
             store.save_run(

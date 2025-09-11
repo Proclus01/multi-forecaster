@@ -5,18 +5,30 @@ Confidence interval estimators for ensemble forecasts.
 Enhancements
 ------------
 - error_mode: additive (default) or multiplicative. When multiplicative,
-  sampled shocks are applied as relative deviations around the point forecast.
+  residual pools MUST be relative deviations (r = (y - yhat) / |y|) computed
+  upstream during training; sampled shocks are applied as relative deviations
+  around the point forecast:
+      y_draw = point * (1 + r)
+  No re-normalization by |point| is performed here in multiplicative mode.
+
 - similar_month_pool: optionally pool residuals from "similar" months to increase
   effective sample size when conditioning by month (supports "none" or "quarter").
+
 - Optional minimum CI half-width when residual pools are tiny (to avoid
   unrealistically narrow bands).
 
 Fix (2025-09-11)
 ----------------
-- Alignment consistency: we now reindex the point forecast series to the requested
+- Alignment consistency: we reindex the point forecast series to the requested
   CI index upfront and refer to that reindexed series consistently both in the
   simulation loop and the post-processing pass (min-band floor). This removes
   any potential mismatch between position- and label-based indexing.
+
+Clarification (2025-09-11)
+--------------------------
+- In multiplicative mode and for point=0, bands collapse to 0.0 (non-negative
+  domain). This is often desirable for common business series. The min-band
+  floor uses a percentage of the point forecast; when point=0 the floor is 0.
 """
 
 from __future__ import annotations
@@ -49,7 +61,7 @@ class ResidualBootstrapCI:
     error_mode : Literal["additive","multiplicative"]
         How to apply sampled residuals to the point forecast:
           - "additive": y_draw = point + residual
-          - "multiplicative": y_draw = point * (1 + residual/|point|)  [relative shock]
+          - "multiplicative": residuals must be relative shocks r; y_draw = point * (1 + r)
     similar_month_pool : Literal["none","quarter"]
         When condition_by_month=True and the per-month pool is small or sparse, pool
         residuals from similar months:
@@ -77,7 +89,10 @@ class ResidualBootstrapCI:
         """
         Compute bootstrap CIs for the provided point forecast series.
 
-        Returns a DataFrame with columns ["low", "high"] aligned to index.
+        Returns
+        -------
+        pd.DataFrame
+            Frame with columns ["low", "high"] aligned to `index`.
         """
         rng = np.random.RandomState(self.random_state)
         draws: list[np.ndarray] = []
@@ -88,7 +103,6 @@ class ResidualBootstrapCI:
         if isinstance(ensemble_point_forecast, pd.Series):
             point_series = ensemble_point_forecast.reindex(index).astype(float)
         else:
-            # Defensive: construct empty series if unexpected type
             point_series = pd.Series(index=index, dtype=float)
 
         def _finite(arr: Iterable[float]) -> np.ndarray:
@@ -129,10 +143,9 @@ class ResidualBootstrapCI:
             if self.error_mode == "additive":
                 y_draws = resampled + point
             else:
-                # Multiplicative approximation: apply relative shock normalized by |point|
-                denom = max(abs(point), eps)
-                rel = resampled / denom
-                y_draws = point * (1.0 + rel)
+                # Multiplicative: residuals are already relative shocks r
+                # Apply as y_draw = point * (1 + r)
+                y_draws = point * (1.0 + resampled)
 
             # Keep non-negative domain for common business series
             y_draws = np.clip(y_draws, 0.0, None)

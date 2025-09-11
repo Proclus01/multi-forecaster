@@ -10,11 +10,15 @@ Updates (2025-09-11)
   - We also ensure feature alignment by reindexing incoming frames to the
     training column order, adding missing model columns filled with training
     means when needed.
-- For Ridge (both standard and non-negative NNLS):
-  - Store training column means and use them for imputation at inference.
-  - For the NNLS path, reuse the centering vector (`_x_mean`) for imputation.
-- For RandomForest:
-  - Store training column means and use them to impute NaNs at inference.
+- Ridge/NNLS & RandomForest:
+  - Training column means are stored; used for imputation at inference.
+  - Added imputation diagnostics at DEBUG level with an INFO escalation when
+    a large fraction of cells/rows require imputation. This helps identify
+    upstream model outages or data drifts.
+- For Ridge:
+  - coefficients() remains as true coefficients.
+  - Added normalized_weights(mode="abs"|"softmax") for interpretability only
+    (NOT the weights used during prediction). See method docstring.
 
 Existing features retained:
 - coefficients() optional method to inspect learned weights/coefficients
@@ -26,7 +30,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import logging
 import numpy as np
@@ -187,6 +191,20 @@ class RidgeStackingFunctional(AggregationFunctional):
       the expected dimensionality).
     - If the model isn't fitted (too few clean samples), we still fall back to
       the row-wise mean for robustness.
+
+    Diagnostics (2025-09-11)
+    ------------------------
+    - During aggregate(), we compute and log imputation diagnostics:
+      percent of cells imputed and percent of rows fully imputed (all NaN before
+      imputation). We log at DEBUG and escalate to INFO if either exceeds 20% cells
+      or 5% rows, respectively.
+
+    Interpretability helper
+    -----------------------
+    - normalized_weights(mode="abs"|"softmax"): returns a normalized, non-negative
+      weight dictionary derived from coefficients for interpretability ONLY.
+      The predictor continues to use raw coefficients. For NNLS (non_negative=True),
+      normalized_weights("abs") equals coefficients normalized to sum to 1.
     """
 
     alphas: List[float] = None
@@ -204,6 +222,8 @@ class RidgeStackingFunctional(AggregationFunctional):
         self._intercept: Optional[float] = None
         # Common: training column means for imputation
         self._col_means_map: Optional[Dict[str, float]] = None  # name -> mean
+        # Last imputation diagnostics
+        self._last_imputation_stats: Optional[Dict[str, float]] = None
 
     def fit(
         self,
@@ -279,21 +299,55 @@ class RidgeStackingFunctional(AggregationFunctional):
 
         return self
 
-    def _build_imputed_matrix(self, M: pd.DataFrame) -> Optional[np.ndarray]:
+    def _build_imputed_matrix(
+        self, M: pd.DataFrame
+    ) -> Optional[Tuple[np.ndarray, Dict[str, float]]]:
         """
         Construct an imputed design matrix aligned to training model order.
         - Reindex columns to training order (self._model_names)
         - Add any missing model columns filled with training means
         - Impute NaNs in present columns with training means
-        Returns None if training order is unknown.
+        Returns (X, stats) or None if training order is unknown.
+
+        stats keys:
+          - cells_total, cells_imputed, pct_cells_imputed
+          - rows_total, rows_fully_imputed, pct_rows_fully_imputed
+          - missing_columns_added
         """
         if self._model_names is None:
             return None
         df = M.reindex(columns=self._model_names)  # may add missing columns as NaN
-        X = df.values.astype(float)
+
+        # Diagnostics based on pre-imputation NaNs
+        pre_vals = df.values.astype(float)
+        rows_total = pre_vals.shape[0]
+        cells_total = pre_vals.size
+        nan_mask_pre = ~np.isfinite(pre_vals)
+        cells_imputed = int(np.count_nonzero(nan_mask_pre))
+        rows_fully_imputed = int(np.sum(~np.any(np.isfinite(pre_vals), axis=1)))
+        missing_columns_added = int(
+            len(self._model_names) - sum(c in M.columns for c in self._model_names)
+        )
+
+        X = pre_vals.copy()
+        stats = {
+            "cells_total": float(cells_total),
+            "cells_imputed": float(cells_imputed),
+            "pct_cells_imputed": (
+                float(cells_imputed / cells_total) if cells_total > 0 else 0.0
+            ),
+            "rows_total": float(rows_total),
+            "rows_fully_imputed": float(rows_fully_imputed),
+            "pct_rows_fully_imputed": (
+                float(rows_fully_imputed / rows_total) if rows_total > 0 else 0.0
+            ),
+            "missing_columns_added": float(missing_columns_added),
+        }
+
         # If we don't have means, nothing more to do
         if self._col_means_map is None:
-            return X
+            return X, stats
+
         # Build vector of means in training order
         means_vec = np.array(
             [self._col_means_map.get(n, np.nan) for n in self._model_names], dtype=float
@@ -301,19 +355,35 @@ class RidgeStackingFunctional(AggregationFunctional):
         # Where X is NaN, fill with corresponding training mean
         nan_mask = ~np.isfinite(X)
         if np.any(nan_mask):
-            # For any NaN where mean is also NaN, fallback to row-wise finite mean of the row (last resort)
-            X_imputed = X.copy()
-            # Primary imputation from training means
-            X_imputed[nan_mask] = np.take(means_vec, np.where(nan_mask)[1])
-            # Secondary imputation if training means had NaNs
-            still_nan = ~np.isfinite(X_imputed)
+            X[nan_mask] = np.take(means_vec, np.where(nan_mask)[1])
+            # Secondary imputation if training means had NaNs: row-wise finite mean
+            still_nan = ~np.isfinite(X)
             if np.any(still_nan):
-                row_means = np.nanmean(X_imputed, axis=1)
-                # If an entire row is NaN, keep it as NaN; prediction will fallback later
-                r_idx, c_idx = np.where(still_nan)
-                X_imputed[still_nan] = row_means[r_idx]
-            return X_imputed
-        return X
+                row_means = np.nanmean(X, axis=1)
+                r_idx, _ = np.where(still_nan)
+                X[still_nan] = row_means[r_idx]
+        return X, stats
+
+    def _log_imputation_stats(self, stats: Dict[str, float]) -> None:
+        """
+        Emit imputation diagnostics. Escalate to INFO if thresholds are exceeded.
+        """
+        self._last_imputation_stats = stats
+        pct_cells = stats.get("pct_cells_imputed", 0.0)
+        pct_rows = stats.get("pct_rows_fully_imputed", 0.0)
+        lvl = logging.INFO if (pct_cells >= 0.20 or pct_rows >= 0.05) else logging.DEBUG
+        logger.log(
+            lvl,
+            "RidgeStacking: imputed %.1f%% cells (%d/%d), %.1f%% rows fully imputed (%d/%d), "
+            "missing_columns_added=%d",
+            100.0 * pct_cells,
+            int(stats.get("cells_imputed", 0)),
+            int(stats.get("cells_total", 0)),
+            100.0 * pct_rows,
+            int(stats.get("rows_fully_imputed", 0)),
+            int(stats.get("rows_total", 0)),
+            int(stats.get("missing_columns_added", 0)),
+        )
 
     def aggregate(self, M: pd.DataFrame) -> pd.Series:
         # If we never fitted anything and have no training order, fallback
@@ -321,9 +391,11 @@ class RidgeStackingFunctional(AggregationFunctional):
             return M.mean(axis=1, skipna=True)
 
         # Build imputed matrix in the training order
-        X = self._build_imputed_matrix(M)
-        if X is None:
+        built = self._build_imputed_matrix(M)
+        if built is None:
             return M.mean(axis=1, skipna=True)
+        X, stats = built
+        self._log_imputation_stats(stats)
 
         # If every row remains NaN (e.g., no columns and no means), fallback
         if not np.any(np.isfinite(X)):
@@ -331,7 +403,6 @@ class RidgeStackingFunctional(AggregationFunctional):
 
         # If the model isn't fitted, fallback to row-wise mean of available predictions
         if self._model is None and self._w is None:
-            # Row-wise mean across whatever models are present in M
             return M.mean(axis=1, skipna=True)
 
         # Predict using the appropriate fitted variant
@@ -346,7 +417,6 @@ class RidgeStackingFunctional(AggregationFunctional):
             and self._intercept is not None
             and self._model_names is not None
         )
-        # Center using training means; X already aligned to training order
         Xc = X - self._x_mean
         preds = (Xc @ self._w) + self._intercept
         return pd.Series(preds, index=M.index, dtype=float)
@@ -359,6 +429,58 @@ class RidgeStackingFunctional(AggregationFunctional):
             return dict(zip(self._model_names, coefs))
         if self._w is not None:
             return dict(zip(self._model_names, self._w.tolist()))
+        return None
+
+    def normalized_weights(self, mode: str = "abs") -> Optional[Dict[str, float]]:
+        """
+        Return normalized, non-negative weights derived from the learned coefficients.
+
+        IMPORTANT
+        ---------
+        - These are for interpretability ONLY. The predictor uses the raw
+          coefficients learned by Ridge/NNLS.
+        - For non-negative mode (NNLS), "abs" simply normalizes the learned w.
+          For standard Ridge (coefficients may be negative), "abs" normalizes
+          absolute values; "softmax" applies a softmax over raw coefficients.
+
+        Parameters
+        ----------
+        mode : {"abs","softmax"}
+            - "abs" (default): normalize abs(coef) to sum to 1 (or w for NNLS).
+            - "softmax": normalize exp(coef - max(coef)) to sum to 1.
+
+        Returns
+        -------
+        Optional[Dict[str, float]]
+            Mapping model_name -> normalized weight; or None if not fitted.
+        """
+        names = self._model_names
+        if names is None:
+            return None
+
+        if self._w is not None:  # NNLS path (non-negative)
+            w = np.array(self._w, dtype=float)
+            s = float(np.sum(w))
+            if s <= 0:
+                return None
+            return dict(zip(names, (w / s).tolist()))
+
+        if self._model is not None:
+            c = np.array(self._model.coef_, dtype=float)
+            if mode == "softmax":
+                z = c - np.max(c)
+                e = np.exp(z)
+                s = float(np.sum(e))
+                if s <= 0:
+                    return None
+                return dict(zip(names, (e / s).tolist()))
+            # default "abs"
+            a = np.abs(c)
+            s = float(np.sum(a))
+            if s <= 0:
+                return None
+            return dict(zip(names, (a / s).tolist()))
+
         return None
 
 
@@ -374,6 +496,8 @@ class RandomTreesStackingFunctional(AggregationFunctional):
       order, add any missing model columns, and impute NaNs with training
       means. This avoids collapsing to simple row-wise means and lets the
       trained forest operate on consistent features.
+    - Emit imputation diagnostics at DEBUG, with INFO escalation thresholds
+      identical to RidgeStackingFunctional.
     """
 
     n_estimators: int = 200
@@ -385,6 +509,7 @@ class RandomTreesStackingFunctional(AggregationFunctional):
         self._model: Optional[RandomForestRegressor] = None
         self._model_names: Optional[List[str]] = None
         self._col_means_map: Optional[Dict[str, float]] = None  # name -> mean
+        self._last_imputation_stats: Optional[Dict[str, float]] = None
 
     def fit(
         self,
@@ -420,36 +545,81 @@ class RandomTreesStackingFunctional(AggregationFunctional):
             self._model.fit(Xtr, ytr)
         return self
 
-    def _build_imputed_matrix(self, M: pd.DataFrame) -> Optional[np.ndarray]:
+    def _build_imputed_matrix(
+        self, M: pd.DataFrame
+    ) -> Optional[Tuple[np.ndarray, Dict[str, float]]]:
         if self._model_names is None:
             return None
         df = M.reindex(columns=self._model_names)
-        X = df.values.astype(float)
+        pre_vals = df.values.astype(float)
+        rows_total = pre_vals.shape[0]
+        cells_total = pre_vals.size
+        nan_mask_pre = ~np.isfinite(pre_vals)
+        cells_imputed = int(np.count_nonzero(nan_mask_pre))
+        rows_fully_imputed = int(np.sum(~np.any(np.isfinite(pre_vals), axis=1)))
+        missing_columns_added = int(
+            len(self._model_names) - sum(c in M.columns for c in self._model_names)
+        )
+
+        X = pre_vals.copy()
+        stats = {
+            "cells_total": float(cells_total),
+            "cells_imputed": float(cells_imputed),
+            "pct_cells_imputed": (
+                float(cells_imputed / cells_total) if cells_total > 0 else 0.0
+            ),
+            "rows_total": float(rows_total),
+            "rows_fully_imputed": float(rows_fully_imputed),
+            "pct_rows_fully_imputed": (
+                float(rows_fully_imputed / rows_total) if rows_total > 0 else 0.0
+            ),
+            "missing_columns_added": float(missing_columns_added),
+        }
+
         if self._col_means_map is None:
-            return X
+            return X, stats
+
         means_vec = np.array(
             [self._col_means_map.get(n, np.nan) for n in self._model_names], dtype=float
         )
         nan_mask = ~np.isfinite(X)
         if np.any(nan_mask):
-            X_imputed = X.copy()
-            X_imputed[nan_mask] = np.take(means_vec, np.where(nan_mask)[1])
-            still_nan = ~np.isfinite(X_imputed)
+            X[nan_mask] = np.take(means_vec, np.where(nan_mask)[1])
+            still_nan = ~np.isfinite(X)
             if np.any(still_nan):
-                row_means = np.nanmean(X_imputed, axis=1)
+                row_means = np.nanmean(X, axis=1)
                 r_idx, _ = np.where(still_nan)
-                X_imputed[still_nan] = row_means[r_idx]
-            return X_imputed
-        return X
+                X[still_nan] = row_means[r_idx]
+        return X, stats
+
+    def _log_imputation_stats(self, stats: Dict[str, float]) -> None:
+        self._last_imputation_stats = stats
+        pct_cells = stats.get("pct_cells_imputed", 0.0)
+        pct_rows = stats.get("pct_rows_fully_imputed", 0.0)
+        lvl = logging.INFO if (pct_cells >= 0.20 or pct_rows >= 0.05) else logging.DEBUG
+        logger.log(
+            lvl,
+            "RandomTreesStacking: imputed %.1f%% cells (%d/%d), %.1f%% rows fully imputed (%d/%d), "
+            "missing_columns_added=%d",
+            100.0 * pct_cells,
+            int(stats.get("cells_imputed", 0)),
+            int(stats.get("cells_total", 0)),
+            100.0 * pct_rows,
+            int(stats.get("rows_fully_imputed", 0)),
+            int(stats.get("rows_total", 0)),
+            int(stats.get("missing_columns_added", 0)),
+        )
 
     def aggregate(self, M: pd.DataFrame) -> pd.Series:
         # If no trained model and no training order, fallback
         if self._model is None and self._model_names is None:
             return M.mean(axis=1, skipna=True)
 
-        X = self._build_imputed_matrix(M)
-        if X is None:
+        built = self._build_imputed_matrix(M)
+        if built is None:
             return M.mean(axis=1, skipna=True)
+        X, stats = built
+        self._log_imputation_stats(stats)
 
         # If model not fitted (too few samples), fallback to row-wise mean
         if self._model is None:

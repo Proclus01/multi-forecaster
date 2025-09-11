@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import warnings
+from collections import OrderedDict
 from contextlib import contextmanager
 from tempfile import TemporaryDirectory
 from typing import List, Optional, Tuple, Dict
@@ -139,13 +140,28 @@ class NeuralProphetModel(ForecastModel):
 
     Cache Safety Update (2025-09-11)
     --------------------------------
-    _model_cache is now keyed by a series fingerprint (ds+values) in addition to the
-    prior tuple, preventing cross-series leakage when two different series share the
-    same date span and lengths.
+    _model_cache is now a bounded LRU keyed by a series fingerprint in addition to the
+    prior tuple, preventing unbounded growth across many series.
+
+    Class API
+    ---------
+    - set_cache_maxsize(maxsize: int) -> None
+    - clear_cache() -> None
     """
 
-    # cache: key=(fingerprint, ("NP",), train_years tuple, start_ns, end_ns, n_rows) → (model, last_date_ns)
-    _model_cache: Dict[Tuple, Tuple[object, int]] = {}
+    # LRU cache: key=(fingerprint, ("NP",), train_years tuple, start_ns, end_ns, n_rows) → (model, last_date_ns)
+    _model_cache: "OrderedDict[Tuple, Tuple[object, int]]" = OrderedDict()
+    _cache_maxsize: int = 64
+
+    @classmethod
+    def set_cache_maxsize(cls, maxsize: int) -> None:
+        cls._cache_maxsize = max(1, int(maxsize))
+        while len(cls._model_cache) > cls._cache_maxsize:
+            cls._model_cache.popitem(last=False)
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        cls._model_cache.clear()
 
     def __init__(self, name: str, config):
         super().__init__(name, config)
@@ -159,6 +175,15 @@ class NeuralProphetModel(ForecastModel):
             self._last_date = pd.to_datetime(full_df["ds"]).max()
             self._sp_ref = seasonal_pivot.copy() if seasonal_pivot is not None else None
             return
+
+        # Optional LRU override
+        maxsize = getattr(self.config, "np_cache_maxsize", None)
+        if (
+            isinstance(maxsize, int)
+            and maxsize > 0
+            and maxsize != self.__class__._cache_maxsize
+        ):
+            self.__class__.set_cache_maxsize(maxsize)
 
         self._sp_ref = seasonal_pivot.copy() if seasonal_pivot is not None else None
 
@@ -202,6 +227,7 @@ class NeuralProphetModel(ForecastModel):
 
         cached = self.__class__._model_cache.get(key, None)
         if cached is not None:
+            self.__class__._model_cache.move_to_end(key, last=True)
             self._model = cached[0]
             self._last_date = pd.to_datetime(cached[1])
             return
@@ -213,7 +239,6 @@ class NeuralProphetModel(ForecastModel):
         for q in [low_q, 0.5, up_q]:
             if q not in cfg_qs:
                 cfg_qs.append(q)
-        # Deduplicate and sort
         cfg_qs = sorted(set(float(q) for q in cfg_qs))
 
         m = NeuralProphet(
@@ -230,8 +255,10 @@ class NeuralProphetModel(ForecastModel):
             return
 
         self._model = m
-        # store in cache
+        # store in LRU cache
         self.__class__._model_cache[key] = (m, int(self._last_date.value))
+        if len(self.__class__._model_cache) > self.__class__._cache_maxsize:
+            self.__class__._model_cache.popitem(last=False)
 
     def _fallback_month_means(self, idx: pd.DatetimeIndex) -> np.ndarray:
         if self._sp_ref is None or self._sp_ref.empty:

@@ -14,6 +14,15 @@ Enhancements (2025-09-11)
 - New flag --full-year-output to write 12 months (actuals + forecasts) to CSV/plot/Excel.
 - After a run completes, print a concise run summary including the aggregation functional
   and champion (when AUTO_CC is used).
+
+Enhancements (Priority 2)
+-------------------------
+- --ci-mode {additive,multiplicative} to control how CI residuals are interpreted.
+- --full-year-model-fills {actual,blank,model} to choose how per-model columns are filled
+  for months with actuals in the full-year sheet/content. Current pipeline supports
+  'actual' and 'blank'. The 'model' option is accepted for future compatibility.
+- Optional --calibrate-from <year> is parsed and forwarded into config (not used by
+  the core pipeline yet; reserved for future calibration logic).
 """
 
 from __future__ import annotations
@@ -87,6 +96,26 @@ def _register_csv_subcommand(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Write 12 months (actuals where known + forecasts for missing) to CSV/plot/Excel.",
     )
+    csvp.add_argument(
+        "--ci-mode",
+        choices=["additive", "multiplicative"],
+        default=None,
+        help="Confidence interval residual mode for bootstrap CI.",
+    )
+    csvp.add_argument(
+        "--full-year-model-fills",
+        choices=["actual", "blank", "model"],
+        default=None,
+        help="How to fill per-model columns in full-year output for months with actuals: "
+        "'actual' (fill with actuals), 'blank' (leave blank), 'model' (keep model predictions; "
+        "accepted for future compatibility).",
+    )
+    csvp.add_argument(
+        "--calibrate-from",
+        type=int,
+        default=None,
+        help="Optional: year to pre-seed residual pools from (reserved for future use).",
+    )
     csvp.set_defaults(handler=_handle_csv)
 
 
@@ -142,10 +171,23 @@ def _handle_csv(args: argparse.Namespace) -> int:
         cfg.aggregator = str(args.aggregator)
     if args.models:
         cfg.models = list(args.models)
-    if args.no_excel:
+    if args.no - excel if False else args.no_excel:
         cfg.write_excel_results = False
     if args.full_year_output:
         cfg.write_full_year_output = True
+    if args.ci_mode:
+        cfg.residual_ci_error_mode = args.ci_mode
+    if args.full_year_model_fills:
+        # Map CLI to config. Current pipeline supports 'actual' and 'blank'.
+        if args.full_year_model_fills == "actual":
+            cfg.write_model_actuals_in_full_year = True
+        elif args.full_year_model_fills in ("blank", "model"):
+            # 'model' accepted for future compatibility; presently treated as blank
+            cfg.write_model_actuals_in_full_year = False
+        # Keep a breadcrumb for future enhancements
+        setattr(cfg, "full_year_model_fill_mode", args.full_year_model_fills)
+    if args.calibrate_from is not None:
+        setattr(cfg, "calibrate_from_year", int(args.calibrate_from))
 
     save_dir: Optional[str] = args.save_dir if args.save_dir != "" else None
     pipeline = ForecastPipeline(cfg)

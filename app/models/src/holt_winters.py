@@ -1,7 +1,7 @@
-# app/models/src/holt_winters.py
 from __future__ import annotations
 
 import hashlib
+from collections import OrderedDict
 from typing import Dict, Tuple, List, Optional
 
 import numpy as np
@@ -35,11 +35,9 @@ def _z_for_quantile(q: float) -> float:
         0.975: 1.9599639845,
         0.99: 2.326347874,
     }
-    # Snap to nearest known key if very close
     for k, v in table.items():
         if abs(q - k) < 1e-6:
             return v
-    # Reasonable default
     return 1.6448536269  # ~0.95
 
 
@@ -63,24 +61,41 @@ class HoltWintersModel(ForecastModel):
 
     Enhancements
     ------------
-    - Parameter cache key now includes a series fingerprint alongside train_years,
-      preventing reuse of parameters across distinct series that share the same
-      calendar span.
-    - Sequential search uses early stopping when AIC does not improve for a few steps.
-    - Parallel branch unchanged.
-    - CI bounds respect global quantiles (config.ci_lower_q / ci_upper_q) using
-      residual std and normal approximation.
+    - Parameter cache key includes a series fingerprint and train_years.
+    - Sequential search with early stopping when AIC stalls.
+    - Parallel branch supported.
+    - CI bounds respect global quantiles via residual std and normal approximation.
+
+    New (2025-09-11)
+    ----------------
+    - Bounded LRU parameter cache with configurable max size. Exposes clear_cache()
+      and set_cache_maxsize().
     """
 
-    _param_cache: Dict[
-        Tuple[
-            str, Tuple[int, ...], Tuple[Optional[str], ...], Tuple[Optional[str], ...]
-        ],
-        Dict,
-    ] = {}
     # key: (fingerprint, train_years, trend_options, seasonal_options) -> best_kws
+    _param_cache: "OrderedDict[Tuple, Dict]" = OrderedDict()
+    _cache_maxsize: int = 256
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        cls._param_cache.clear()
+
+    @classmethod
+    def set_cache_maxsize(cls, maxsize: int) -> None:
+        cls._cache_maxsize = max(1, int(maxsize))
+        while len(cls._param_cache) > cls._cache_maxsize:
+            cls._param_cache.popitem(last=False)
 
     def fit(self, full_df, seasonal_pivot=None):
+        # Optional LRU size override
+        maxsize = getattr(self.config, "hw_cache_maxsize", None)
+        if (
+            isinstance(maxsize, int)
+            and maxsize > 0
+            and maxsize != self.__class__._cache_maxsize
+        ):
+            self.__class__.set_cache_maxsize(maxsize)
+
         ts = full_df.set_index("ds")["y"].asfreq("MS")
         self._last_date = ts.index.max()
 
@@ -106,9 +121,8 @@ class HoltWintersModel(ForecastModel):
         fp = _series_fingerprint(ts[ts.index.year.isin(tys)] if tys else ts)
         key = (fp, tys, tuple(opt_trends), tuple(opt_seasonals))
 
-        if key in self.__class__._param_cache:
-            best_kws = self.__class__._param_cache[key]
-        else:
+        cached = self.__class__._param_cache.get(key, None)
+        if cached is None:
 
             def _aic_hw_score(trend, seasonal):
                 kws = _build_kws(trend, seasonal)
@@ -142,7 +156,15 @@ class HoltWintersModel(ForecastModel):
                 best_kws = (
                     min(valid, key=lambda x: x[0])[1] if valid else {"trend": None}
                 )
+
+            # LRU put
             self.__class__._param_cache[key] = best_kws
+            if len(self.__class__._param_cache) > self.__class__._cache_maxsize:
+                self.__class__._param_cache.popitem(last=False)
+        else:
+            # LRU touch
+            self.__class__._param_cache.move_to_end(key, last=True)
+            best_kws = cached
 
         self._res = ExponentialSmoothing(ts, **best_kws).fit(optimized=True)
 

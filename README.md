@@ -1,39 +1,59 @@
 # README
 
-> Open-source, modular forecasting core centered on the nonlinear tensor mapping **B' = F(B)** — from a canonical time-series state to an ensemble forecast with confidence intervals, storage, and evaluation.
+> Open‑source, modular forecasting core centered on the nonlinear mapping B' = F(B): take a canonical time‑series state and produce an ensemble forecast with confidence intervals, storage, evaluation, and clear artifacts.
+
+Updated: September 11, 2025
 
 ---
 
 ## Contents
 
-* [Features](#features)
-* [Requirements](#requirements)
-* [Install](#install)
-* [Repo layout](#repo-layout)
-* [Data placement (three options)](#data-placement-three-options)
-* [Quickstart (programmatic)](#quickstart-programmatic)
-* [Batch example (multiple locations)](#batch-example-multiple-locations)
-* [Configuration](#configuration)
-* [Models included](#models-included)
-* [Ensembling & Champion–Challenger](#ensembling--championchallenger)
-* [Confidence intervals](#confidence-intervals)
-* [Outputs & artifacts](#outputs--artifacts)
-* [Evaluation & retro metrics](#evaluation--retro-metrics)
-* [Troubleshooting](#troubleshooting)
-* [Extending the system](#extending-the-system)
-* [FAQ](#faq)
+- Features
+- Requirements
+- Install
+- Repo layout
+- Data placement (three options)
+- Quickstart (programmatic)
+- Batch example (multiple locations)
+- Configuration
+- Models included
+- Ensembling & Champion–Challenger
+- Confidence intervals
+- Outputs & artifacts
+- Evaluation & retro metrics
+- CLI reference
+- Caching and performance
+- Troubleshooting
+- Extending the system
+- Security note
+- FAQ
+- License
 
 ---
 
 ## Features
 
-* **Canonical core**: `SeriesState` and `ForecastResult` types unify the pipeline.
-* **Adapters**: convert business-specific data → canonical shapes (e.g., `LocationDataAdapter`).
-* **Model zoo**: Seasonal Naive, Monte Carlo (seasonal draws), ARIMA (SARIMAX), Holt-Winters, Prophet\*, NeuralProphet\*.
-* **Robust ensembling**: mean, inverse-error weights, ridge stacking, random trees stacking, online inverse-error.
-* **Champion–Challenger**: automatic aggregator selection with overfit guard and complexity penalty.
-* **CIs**: residual bootstrap (month-conditioned) or model-native bands with safe fallbacks.
-* **Artifacts**: per-run CSVs/plots and optional workbook export; metrics and retro-evaluation.
+- Canonical core: SeriesState and ForecastResult unify the pipeline and artifacts.
+- Adapters: convert business‑specific data into canonical shapes (e.g., LocationDataAdapter).
+- Model zoo: Seasonal Naive, Monte Carlo (seasonal draws), ARIMA (SARIMAX), Holt‑Winters, Prophet*, NeuralProphet*.
+- Robust ensembling: simple mean, inverse‑error weights, ridge stacking (with optional non‑negative NNLS), random trees stacking, online inverse‑error.
+- Champion–Challenger with true holdout:
+  - Hold out the last L months (“tail”) from training each aggregator candidate; evaluate strictly on the held‑out tail.
+  - Overfit guard (ratio/absolute gap), complexity penalty, stability tie‑breaker.
+- Confidence intervals (CIs):
+  - Residual bootstrap with month conditioning, additive or multiplicative semantics.
+  - Model‑native bands as fallback, with safe ±p% band for models lacking quantiles.
+- Bounded caches with clear_cache():
+  - ARIMA/Holt‑Winters parameter selection and NeuralProphet fitted models use bounded LRU caches (configurable size).
+- Diagnostics:
+  - Imputation diagnostics for stackers (Ridge/RandomTrees) at inference: % cells imputed, % rows fully imputed, missing columns added.
+  - Online inverse‑error exposes current weights (coefficients) and supports warm‑start from store.
+- Interpretability helper:
+  - RidgeStackingFunctional.normalized_weights(mode="abs"|"softmax") for audit‑friendly, normalized, non‑negative views of coefficients.
+- Artifacts:
+  - Per‑run CSV/PNG and optional Excel workbook export; notes include aggregation mode, champion, leaderboard.
+- Full‑year roll‑up:
+  - 12‑month frames merge known actuals with forecasts; optional control over how per‑model columns are populated for months with actuals.
 
 \* Prophet and NeuralProphet are optional; if not installed, the pipeline degrades gracefully with warnings.
 
@@ -41,14 +61,12 @@
 
 ## Requirements
 
-* **Python**: 3.9–3.12 recommended
-* **System deps**:
-
-  * `pandas`, `numpy`, `scikit-learn`, `matplotlib`, `openpyxl`, `statsmodels`, `joblib`
-  * Optional: `prophet` (or `prophet[torch]` on some platforms), `neuralprophet`, `torch`
-* Platform notes:
-
-  * macOS & Windows are supported. For Prophet/NeuralProphet, consult their install docs for compiler/stan/torch requirements.
+- Python: 3.9–3.12 recommended
+- Core packages: pandas, numpy, scikit‑learn, matplotlib, openpyxl, statsmodels, joblib
+- Optional:
+  - prophet (or prophet[torch] per platform), neuralprophet, torch
+  - scipy (enables NNLS non‑negative stacking)
+- Platforms: macOS & Windows supported. For Prophet/NeuralProphet prerequisites, see their install docs.
 
 ---
 
@@ -68,9 +86,12 @@ pip install pandas numpy scikit-learn matplotlib openpyxl statsmodels joblib
 # optional models (safe to skip)
 pip install prophet
 pip install neuralprophet torch --index-url https://download.pytorch.org/whl/cpu  # example CPU build
+
+# optional for non-negative stacking
+pip install scipy
 ```
 
-> If Prophet/NeuralProphet fail to install, you can still run — those models will be skipped with warnings.
+If Prophet/NeuralProphet fail to install, you can still run — those models are skipped with warnings.
 
 ---
 
@@ -107,21 +128,22 @@ app/
   selection/
     aggregator_select.py
   pipeline.py
-data.py               # Example dataset (Option C)
+main.py
+tests/
 ```
 
 ---
 
 ## Data placement (three options)
 
-You can keep business data **outside** the core or co-locate it. The adapter expects a top-level variable named `location_data` with this shape:
+You can keep business data outside the core or co‑locate it. The adapter expects a top‑level variable named location_data with this shape:
 
 ```python
 LocationData = Dict[str, Dict[str, Dict[int, Dict[int, float]]]]
 # location -> {"Actual": {year: {month: value}}, "Budget": {year: {month: value}}}
 ```
 
-**Option A (recommended)**: external module (clean separation)
+Option A (recommended): external module (clean separation)
 
 ```
 your-repo/
@@ -131,9 +153,9 @@ your-repo/
   app/
 ```
 
-Load by importing `client_pkg.my_data`.
+Load with import client_pkg.my_data.
 
-**Option B**: extension path (co-located but outside core)
+Option B: extension path (co‑located but outside core)
 
 ```
 your-repo/
@@ -144,33 +166,29 @@ your-repo/
   app/
 ```
 
-Import `extensions.datasets.location_data`.
+Import extensions.datasets.location_data.
 
-**Option C (legacy / quickstart)**: `app/data.py`
+Option C (legacy / quickstart): app/data.py
 
-Use the included `data.py` at the repo root or move it to `app/data.py` and import `app.data`.
+Use the included data.py at the repo root or move it to app/data.py and import app.data.
 
-> No matter which option you choose, ensure the parent folder is importable (has `__init__.py` or is on `PYTHONPATH`).
+Note: Ensure the parent folder is importable (has __init__.py or is on PYTHONPATH).
 
 ---
 
 ## Quickstart (programmatic)
 
-Below is a minimal end-to-end script you can run from the repo root. It uses the **included** `data.py` (Option C). If your data lives elsewhere, change the import.
+Minimal end‑to‑end example using the included data.py (Option C). If your data lives elsewhere, change the import.
 
 ```python
 # examples/run_one.py
-"""
-Minimal example: forecast a single location for a given year.
-"""
-
 from dataclasses import dataclass
 import pandas as pd
 
 from app.adapters.location_adapter import LocationDataAdapter, LocationDataAdapterConfig
 from app.pipeline import ForecastPipeline, ForecastConfig
 from app.domain import SeriesState
-from data import location_data  # <- Option C; replace with your module path
+from data import location_data  # Option C
 
 def build_state(location: str, forecast_year: int) -> SeriesState:
     adapter = LocationDataAdapter(LocationDataAdapterConfig(
@@ -183,29 +201,19 @@ def main():
     location = "test_location_name"
     year = 2025
 
-    # Configure the pipeline
     cfg = ForecastConfig(
         forecast_year=year,
-        models=[
-            "SeasonalNaive",
-            "MonteCarlo",
-            "ARIMA",
-            # "Prophet",           # optional if installed
-            # "NeuralProphet",     # optional if installed
-            "HoltWinters",
-        ],
-        aggregator_mode="AUTO_CC",  # try Champion–Challenger
+        models=["SeasonalNaive","MonteCarlo","ARIMA","HoltWinters"],
+        aggregator_mode="AUTO_CC",
         validation_tail_months=4,
         show_progress=True,
-        write_excel_results=True,   # write an Excel workbook per year
+        write_excel_results=True,
     )
     pipe = ForecastPipeline(cfg)
 
-    # Build canonical state and run
     state = build_state(location, year)
     result = pipe.run(state, save_dir="forecasts")
 
-    # Display consolidated annual numbers
     annual, lo, hi = result.annual_summary()
     print(f"{location} {year} — Annual forecast: ${annual:,.2f} (CI: ${lo:,.2f} – ${hi:,.2f})")
 
@@ -252,7 +260,30 @@ if __name__ == "__main__":
 
 ## Configuration
 
-`ForecastConfig` controls runtime, models, ensembling, validation, and outputs.
+ForecastConfig controls runtime, models, ensembling, validation, CIs, and outputs.
+
+Key fields (selected):
+- forecast_year: target year (defaults to current UTC year).
+- models: list of model names to run.
+- aggregator_mode: "FIXED" or "AUTO_CC".
+- aggregator: which functional to use when FIXED.
+- weighting_metric: "SMAPE", "MAPE", or "COMPOSITE".
+- validation_tail_months: tail length L for holdout in champion–challenger mode.
+- prefer_bootstrap_ci: prefer residual bootstrap over model bands.
+- residual_ci_conditioning: month‑conditioned residual pools.
+- residual_ci_error_mode: "additive" or "multiplicative".
+- residual_ci_similar_month_pool: "none" or "quarter" pooling.
+- ci_lower_q / ci_upper_q: lower/upper quantiles for CIs.
+- write_full_year_output: include 12 months in artifacts (actuals + forecasts).
+- write_model_actuals_in_full_year: per‑model columns in full_year_df:
+  - True (default): fill with actuals where known.
+  - False: leave blank/NaN to preserve model identities.
+- Bounded caches:
+  - arima_cache_maxsize (default 256)
+  - hw_cache_maxsize (default 256)
+  - np_cache_maxsize (default 64)
+
+Example:
 
 ```python
 from app.pipeline import ForecastConfig
@@ -260,16 +291,13 @@ from app.pipeline import ForecastConfig
 cfg = ForecastConfig(
     forecast_year=2025,
     random_state=42,
-    models=[ "SeasonalNaive", "MonteCarlo", "ARIMA", "Prophet", "NeuralProphet", "HoltWinters" ],
-
-    weighting_metric="SMAPE",        # or "MAPE", "COMPOSITE"
-    weighting_eps=1e-9,
-
-    aggregator_mode="AUTO_CC",       # or "FIXED"
-    aggregator="BLEND",              # used when FIXED
-    blend_ratio=0.5,                 # for BLEND
-    ridge_alphas=[0.1, 1.0, 10.0],   # for RIDGE_STACKING
-    rf_n_estimators=200,             # for RANDOM_TREES_STACKING
+    models=["SeasonalNaive","MonteCarlo","ARIMA","Prophet","NeuralProphet","HoltWinters"],
+    weighting_metric="SMAPE",
+    aggregator_mode="AUTO_CC",
+    aggregator="BLEND",
+    blend_ratio=0.5,
+    ridge_alphas=[0.1, 1.0, 10.0],
+    rf_n_estimators=200,
 
     aggregator_candidates=[
       {"name": "BLEND", "params": {"alpha": 0.5}},
@@ -286,25 +314,28 @@ cfg = ForecastConfig(
     complexity_penalty=0.02,
     top_k_challengers=2,
 
-    prefer_bootstrap_ci=True,        # CI from residual bootstrap when residuals available
-    residual_ci_conditioning=True,   # month-of-year residual pools
-    mc_simulations=5000,             # bootstrap & MC simulations
+    prefer_bootstrap_ci=True,
+    residual_ci_conditioning=True,
+    residual_ci_error_mode="additive",   # or "multiplicative"
+    residual_ci_similar_month_pool="none",
+    ci_lower_q=0.05,
+    ci_upper_q=0.95,
+    mc_simulations=5000,
 
-    # ARIMA/HW grids (adaptive downshift for small samples)
-    arima_p=range(0,3),
-    arima_d=range(0,3),
-    arima_q=range(0,3),
+    arima_p=range(0,3), arima_d=range(0,3), arima_q=range(0,3),
     hw_trend_options=["add","mul",None],
     hw_seasonal_options=["add","mul",None],
 
-    np_quantiles=[0.05,0.5,0.95,0.99],  # NeuralProphet; falls back to ±np_fallback_ci_pct when missing
+    np_quantiles=[0.05,0.5,0.95,0.99],
     np_fallback_ci_pct=0.20,
 
-    parallel_jobs=1,                  # joblib parallelization for model selection where supported
+    parallel_jobs=1,
     show_progress=True,
     progress_width=40,
 
     write_excel_results=True,
+    write_full_year_output=False,
+    write_model_actuals_in_full_year=True,
 )
 ```
 
@@ -312,182 +343,212 @@ cfg = ForecastConfig(
 
 ## Models included
 
-All models adhere to `ForecastModel` (fit/predict on monthly `ds` index):
+All models implement ForecastModel (fit/predict on monthly ds index):
 
-* **SeasonalNaive** — y\_{t+h} = y\_{t+h-12}, with safe month mean fallback.
-* **MonteCarlo** — Gaussian draws per month-of-year using historical μ/σ, quantile CIs.
-* **ARIMA** — SARIMAX with simple AIC grid search; adaptive grid for short histories; cached by train years.
-* **HoltWinters** — AIC across (trend, seasonal) combos; cached by train years; normal-approx CIs.
-* **Prophet** *(optional)* — Prophet yearly seasonality; native CIs.
-* **NeuralProphet** *(optional)* — sandboxed LR-finder; quantiles if available; otherwise ±p% CI fallback; caching to avoid repeated refits.
+- SeasonalNaive — y_{t+h} = y_{t+h−12} with safe month‑of‑year fallback; CI bands degenerate to point.
+- MonteCarlo — Gaussian month‑wise draws from historical μ/σ; quantile CIs.
+- ARIMA (SARIMAX) — AIC grid with adaptive downsizing for short histories; bounded LRU cache for parameter tuples; conf_int bands.
+- HoltWinters — AIC across (trend, seasonal) combos; bounded LRU cache; normal‑approximation bands.
+- Prophet (optional) — native quantile bands.
+- NeuralProphet (optional) — sandboxed LR‑finder; bounded LRU model cache; robust column extraction and fallbacks.
 
-> Discovery is automatic: `app.models.__init__` walks `app.models.src` and registers any class decorated with `@register_model()`.
+Discovery is automatic: app.models.__init__ walks app.models.src and registers any class decorated with @register_model().
 
 ---
 
 ## Ensembling & Champion–Challenger
 
-Aggregation functionals are in `app/core/aggregation.py`:
+Aggregation functionals (app/core/aggregation.py):
+- SimpleMeanFunctional
+- InverseErrorWeightsFunctional (uses per‑model OOF error)
+- BlendFunctional (convex blend of two functionals; default inverse‑error + mean)
+- RidgeStackingFunctional (linear stacking via RidgeCV; optional non‑negative NNLS)
+- RandomTreesStackingFunctional (nonlinear stacking via RandomForest)
+- OnlineInverseErrorWeightsFunctional (streaming re‑weighting with exponential decay)
 
-* `SimpleMeanFunctional`
-* `InverseErrorWeightsFunctional` (uses per-model OOF error)
-* `BlendFunctional` (convex blend of two functionals; default: inverse-error + mean)
-* `RidgeStackingFunctional` (linear stacking via RidgeCV)
-* `RandomTreesStackingFunctional` (nonlinear stacking via RandomForest)
-* `OnlineInverseErrorWeightsFunctional` (streaming re-weighting as new actuals arrive)
-
-**Modes**
-
-* `FIXED`: use `cfg.aggregator`
-* `AUTO_CC`: run **Champion–Challenger** selection (`selection/aggregator_select.py`)
-
-  * Scores OOF SMAPE and **tail SMAPE** over last *L* known months
-  * Applies **overfit guard** (ratio/absolute gap) and **complexity penalty**
-  * Picks a **champion**; logs a leaderboard; fits the champion functional
+Modes:
+- FIXED: use cfg.aggregator.
+- AUTO_CC: run Champion–Challenger (selection/aggregator_select.py):
+  - Train each candidate on pre‑tail rows only.
+  - Evaluate tail SMAPE on true holdout; log OOF SMAPE (reference), generalization gap (tail − pre‑tail), complexity penalty, and stability tie‑breaker (tail residual variance).
+  - Enforce optional min model coverage in tail; candidates can be disqualified with reason.
 
 ---
 
 ## Confidence intervals
 
-1. **Residual bootstrap** (preferred when residuals exist)
+Residual bootstrap (preferred when residuals exist):
+- Additive mode (default):
+  - residuals e = y − ŷ; apply y_draw = point + e.
+- Multiplicative mode:
+  - residuals are relative shocks r = (y − ŷ) / |y| computed during training.
+  - apply y_draw = point × (1 + r). For point=0, bands collapse to 0 by construction.
+- Options:
+  - Month‑of‑year conditioning and optional quarter pooling for small per‑month pools.
+  - Minimum band floor enforces a conservative half‑width when pools are tiny.
 
-   * Bootstraps ensemble residuals; optionally **month-conditioned** pools
-   * Controlled by `prefer_bootstrap_ci` and `residual_ci_conditioning`
-2. **Model bands aggregation**
-
-   * If insufficient residuals, aggregates per-model lower/upper bands using the same functional
-   * Models that lack bands fall back to a **symmetric ±p%** around their point forecasts (configurable)
+Model bands aggregation (fallback):
+- If insufficient residuals, aggregate per‑model lower/upper bands using the same functional.
+- Models without native bands use a symmetric ±p% around their point forecasts.
 
 ---
 
 ## Outputs & artifacts
 
-When you call `ForecastPipeline.run(state, save_dir="forecasts")` the pipeline writes:
+When you run ForecastPipeline.run(state, save_dir="forecasts"), the pipeline writes:
 
 ```
 forecasts/
   <series_id>/
     <year>/
       <run_id>/
-        forecast.csv         # per-month ensemble + models + CI
+        forecast.csv         # per-month ensemble + per-model + CI
         forecast_plot.png    # ensemble band & per-model lines
-        meta.json            # config, training years, dataset fingerprint, etc.
-        state.pkl            # functional state (weights, residuals), champion spec, leaderboard
-        oof_summary.json     # per-model CV metrics
+        meta.json            # config, dataset fingerprint, year, etc.
+        state.pkl            # ensemble state (functional, residual pools, champion)
+        oof_summary.json     # per-model OOF metrics
         retro_metrics.json   # (written for the previous run if actuals advanced)
 ```
 
-If `write_excel_results=True`, an Excel workbook is maintained:
+Excel workbook (if write_excel_results=True):
 
 ```
 forecasts/<year>_results.xlsx
 ```
 
-* One **worksheet per series** (auto-deduped if names exceed Excel’s 31 character limit)
-* Each sheet contains: month, Ensemble, High/Low midpoint columns, Low/High bands, and **per-model** outputs, plus a **plot** and **annual summary**.
+- One worksheet per series (deduped if name exceeds Excel’s 31‑char limit)
+- Columns: Month, Ensemble, High/Low midpoints, Low/High bounds, and per‑model columns, plus an embedded plot and annual summary.
+- Programmatic writer options (ExcelResultsWriter):
+  - write_blank_for_nan=True to render empty cells instead of “nan”.
+  - include_month_name=True to add a MonthName column.
+
+Full‑year roll‑up:
+- full_year_df/full_year_lo/full_year_hi in ForecastResult combine 12 months (actuals + forecasts).
+- write_model_actuals_in_full_year controls whether per‑model columns are filled with actuals for known months or left blank.
+
+meta.json includes configuration (including residual_ci_error_mode) for audit.
 
 ---
 
 ## Evaluation & retro metrics
 
-* **Current run overlap** (`Evaluator.compute_current_run_metrics`) — if some months in the forecast year already have actuals, computes MAPE/sMAPE/RMSE on the overlap.
-* **Retro evaluation** (`Evaluator.retro_evaluate_previous`) — compares the **previous run’s** predictions against **newly available actuals** and writes `retro_metrics.json` into the previous run directory, appending to history.
+- Current run overlap (Evaluator.compute_current_run_metrics):
+  - If some months in the forecast year already have actuals, compute MAPE, SMAPE, and RMSE on the overlap.
+  - MAPE is robust and ignores zero‑actual positions.
+- Retro evaluation (Evaluator.retro_evaluate_previous):
+  - Compares the previous run’s predictions against newly available actuals; writes retro_metrics.json and appends to a metrics history table.
 
-Both help monitor **convergence** and detect regressions as the year progresses.
+---
+
+## CLI reference
+
+Run:
+
+```bash
+python -m main csv <path/to.csv> --year 2025 --id SeriesA --save-dir forecasts
+```
+
+Common flags:
+- --models <list> override model list.
+- --aggregator and --aggregator_mode (FIXED/AUTO_CC) via config; for CSV subcommand use --aggregator for FIXED mode.
+- --no-excel disable Excel workbook output.
+- --full-year-output write 12 months (actuals + forecasts) to artifacts.
+- --ci-mode {additive,multiplicative} choose CI residual semantics.
+- --full-year-model-fills {actual,blank,model} how to fill per‑model columns in full‑year outputs for months with actuals:
+  - actual (default behavior via config): per‑model = actuals.
+  - blank: leave blank/NaN to preserve model outputs for forecast months only.
+  - model (accepted for forward compatibility; treated as blank in current release).
+- --save-dir <dir> base directory for artifacts (use '' to disable saving).
+
+Note: --calibrate-from <year> is reserved for future use (pre‑seeding residual pools); not active in this release.
+
+---
+
+## Caching and performance
+
+- ARIMA/Holt‑Winters parameter selection caches (bounded LRU):
+  - Class methods: set_cache_maxsize(maxsize: int), clear_cache().
+  - Config keys: arima_cache_maxsize, hw_cache_maxsize.
+- NeuralProphet fitted model cache (bounded LRU):
+  - Class methods: set_cache_maxsize(maxsize: int), clear_cache().
+  - Config key: np_cache_maxsize.
+- Stackers (Ridge/RandomTrees) log imputation stats at DEBUG; escalate to INFO when more than 20% cells or 5% rows are imputed — helpful for noticing upstream model outages or data drift.
+- Residual bootstrap is vectorized; increase mc_simulations for smoother quantiles at higher runtime cost.
 
 ---
 
 ## Troubleshooting
 
-* **`KeyError: Unknown location: X`**
-  The location string you passed isn’t in your `location_data` dict. Check spelling/case.
-
-* **`ValueError: NO_ACTUAL_DATA`**
-  The location exists but has no `"Actual"` data. Provide at least one year of actuals.
-
-* **Zeros in current forecast year**
-  By default, zeros in `forecast_year` actuals are treated as **missing** (`treat_zero_as_missing_in_forecast_year=True`).
-  This avoids contaminating training with “placeholder” zeros.
-
-* **Prophet / NeuralProphet import warnings**
-  They’re optional. If install is hard on your platform, keep them disabled; the pipeline will still run.
-
-* **ARIMA noisy warnings or slow fit**
-  Reduce the search grid in `ForecastConfig` (`arima_p/d/q`), or accept the adaptive downshift for short histories.
-
-* **Excel image missing**
-  If `openpyxl` cannot embed the PNG for any reason, the workbook still writes numeric content.
-
-* **Progress bars in CI logs**
-  Set `show_progress=False` in `ForecastConfig` for quieter logs.
+- KeyError: Unknown location: X — The location isn’t in your location_data dict; check spelling/case.
+- ValueError: NO_ACTUAL_DATA — Location exists but has no "Actual" data; provide at least one year.
+- Zeros in current forecast year — By default, zeros in forecast_year actuals are treated as missing (adapter flag treat_zero_as_missing_in_forecast_year=True).
+- Prophet / NeuralProphet warnings — Optional; if install is hard on your platform, keep them disabled.
+- ARIMA slow fit — Reduce arima_p/d/q ranges or rely on the adaptive downsizing for short histories.
+- Bands look too tight (multiplicative mode, small pools) — Consider quarter pooling, increasing simulations, or using additive mode until more residuals accumulate.
+- Imputation messages at INFO — Many imputed cells/rows suggest some model columns were missing; investigate upstream model predictions.
+- Excel image missing — If openpyxl cannot embed the PNG, the workbook still writes numeric content.
+- Progress bars in CI logs — Set show_progress=False.
 
 ---
 
 ## Extending the system
 
-### Add a new model
-
-Create `app/models/src/my_model.py`:
+Add a new model:
 
 ```python
 from __future__ import annotations
-import numpy as np
-import pandas as pd
+import numpy as np, pandas as pd
 from app.models.base import ForecastModel
 from app.models.registry import register_model
 
 @register_model(style=("dashdot","C7"))
 class MyCoolModel(ForecastModel):
-    """
-    Example model. Must implement fit() and predict().
-    """
-
     def fit(self, full_df: pd.DataFrame, seasonal_pivot: pd.DataFrame | None = None):
         self._last_date = pd.to_datetime(full_df["ds"]).max()
-        # ... train anything you like ...
+        # train...
 
     def predict(self, periods: int) -> pd.DataFrame:
         idx = pd.date_range(self._last_date + pd.offsets.MonthBegin(1), periods=periods, freq="MS")
-        yhat = np.zeros(len(idx), dtype=float)  # <- replace
-        return pd.DataFrame(
-            {"forecast": yhat, "ci_lower": yhat, "ci_upper": yhat},
-            index=idx,
-        ).rename_axis("ds")
+        yhat = np.zeros(len(idx), dtype=float)
+        return pd.DataFrame({"forecast": yhat, "ci_lower": yhat, "ci_upper": yhat}, index=idx).rename_axis("ds")
 ```
 
-The discovery mechanism auto-registers it; then add `"MyCoolModel"` to `ForecastConfig.models`.
+Registering via @register_model makes it discoverable. Then add "MyCoolModel" to ForecastConfig.models.
 
-### Add a custom aggregator
+Add a custom aggregator:
+- Implement AggregationFunctional (see app/core/aggregation.py) and wire it through AggregatorFactory for AUTO_CC or set cfg.aggregator for FIXED.
 
-Implement `AggregationFunctional` (see `app/core/aggregation.py`) and plug it into:
+Adapters:
+- Mirror LocationDataAdapter to convert your source data into SeriesState. Keep business naming/rules in app/adapters/* so the core remains open‑source friendly.
 
-* `ForecastConfig.aggregator` (for `FIXED` mode), or
-* `aggregator_candidates` (for `AUTO_CC` mode)
+Ridge interpretability:
+- Use RidgeStackingFunctional.normalized_weights("abs"|"softmax") to present normalized, non‑negative weights for audit; predictions still use true coefficients.
 
-### Add another adapter
+---
 
-Mirror `LocationDataAdapter` to convert your source data into `SeriesState`. Keep **all business mapping** and **naming** inside `app/adapters/…` so the core remains open-source friendly.
+## Security note
+
+Forecast state is stored as a pickle (state.pkl). Do not load pickles from untrusted sources. For portability, use the CSV/Parquet/JSON artifacts. The pipeline records key configuration (including residual_ci_error_mode) in meta.json for auditability across runs.
 
 ---
 
 ## FAQ
 
-**Q: Do I need budgets?**
-A: No. Budgets are optional; the adapter uses actuals to build seasonality, and budgets can be treated as separate model inputs in the future if needed.
-
-**Q: Can I forecast partial years?**
-A: Yes. The pipeline forecasts only the **missing months** in `forecast_year` and preserves already-known actuals in outputs.
-
-**Q: How reproducible are results?**
-A: Set `random_state` in `ForecastConfig`. Some external libs (Prophet/NP) may still introduce slight nondeterminism.
-
-**Q: How big should my history be?**
-A: As a rule of thumb, at least 2–3 full years help seasonality-aware models. The pipeline contains safe fallbacks (month means) to avoid NaNs.
+- Do I need budgets?
+  - No. Budgets are optional; the adapter uses actuals for seasonality. Budgets can be integrated as features in custom models if needed.
+- Can I forecast partial years?
+  - Yes. The pipeline forecasts only the missing months in forecast_year and preserves known actuals in outputs. Full‑year roll‑up merges actuals + forecasts for 12 months.
+- How reproducible are results?
+  - Set random_state in ForecastConfig. Some external libs (Prophet/NeuralProphet) may still introduce slight nondeterminism.
+- How big should my history be?
+  - At least 2–3 full years help; the pipeline has month‑of‑year fallbacks to avoid NaNs.
+- Multiplicative vs additive CI — which to choose?
+  - Additive uses absolute error pools; multiplicative uses relative shocks (r = (y − ŷ)/|y|). Multiplicative bands scale with the level and collapse to 0 when the point is 0, which is often desired for non‑negative business series.
 
 ---
 
 ## License
 
-MIT. 
+MIT.
 
-This project is designed to keep the **core** open and clean. Place any proprietary data or adapters outside the core if required by your org’s policies.
+This project keeps the core open and clean. Place proprietary data or adapters outside the core if required by your organization’s policies.

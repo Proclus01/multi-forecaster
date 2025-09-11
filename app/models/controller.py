@@ -3,6 +3,9 @@ ModelController orchestrates model instantiation, OOF building, and aligned pred
 
 Enhancements
 ------------
+- Robust MAPE everywhere: standardized on app.core.metrics.mape to avoid infinities
+  when actuals are zero or near-zero. This replaces sklearn's mean_absolute_percentage_error
+  in OOF fold metrics and in incremental diagnostics.
 - Configurable month-of-year fallback statistic ("mean" or "median") via
   ForecastConfig.month_fallback_stat. This improves robustness for skewed series.
 - Retains robust NaN patching for per-model predictions and oof_df generation.
@@ -18,12 +21,11 @@ from typing import Dict, List, Optional, Tuple, Callable
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import mean_absolute_percentage_error
 
 from .registry import MODEL_REGISTRY
 from .base import ForecastModel
 from ..domain import SeriesState
-from ..core.metrics import smape, mase
+from ..core.metrics import smape, mase, mape  # standardized robust metrics
 from ..utils.progress import ProgressBar
 
 logger = logging.getLogger(__name__)
@@ -31,6 +33,28 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class OOFBundle:
+    """
+    Container for out-of-fold (OOF) data used by aggregation selection and diagnostics.
+
+    Attributes
+    ----------
+    X : np.ndarray
+        Stacked per-model OOF predictions, shape (n_samples, n_models).
+    y : np.ndarray
+        Corresponding actual values, shape (n_samples,).
+    months : np.ndarray
+        Month-of-year for each row in X/y (1..12), aligned with chronological order.
+    avg_mape : Dict[str, float]
+        Average robust MAPE per model across CV folds.
+    avg_smape : Dict[str, float]
+        Average SMAPE per model across CV folds.
+    avg_mase : Dict[str, float]
+        Average MASE per model across CV folds.
+    oof_df : pd.DataFrame
+        Index: ds (DatetimeIndex); Columns: per-model predictions + 'actual'.
+        Chronological and NaN-free by construction.
+    """
+
     X: np.ndarray
     y: np.ndarray
     months: np.ndarray
@@ -41,6 +65,11 @@ class OOFBundle:
 
 
 class ModelController:
+    """
+    Materializes requested models, builds OOF predictions and per-model forecasts, and
+    provides helper utilities for one-step predictions and training context overrides.
+    """
+
     def __init__(self, config):
         self.config = config
         available = sorted(MODEL_REGISTRY.keys())
@@ -75,11 +104,13 @@ class ModelController:
     def training_context(
         self, train_years: Optional[List[int]], backtest_year: Optional[int] = None
     ):
+        """
+        Temporarily override the controller's config to set training and backtest years.
+        Ensures restoration after use.
+        """
         old_train_years = getattr(self.config, "train_years", None)
         old_backtest_year = getattr(self.config, "backtest_year", None)
-        safe_train_years: List[int] = (
-            list(train_years) if train_years is not None else []
-        )
+        safe_train_years: List[int] = list(train_years) if train_years is not None else []
         self.config.train_years = safe_train_years
         self.config.backtest_year = backtest_year
         try:
@@ -111,12 +142,10 @@ class ModelController:
         val = np.nan
         try:
             if seasonal_pivot is not None and not seasonal_pivot.empty and tyears:
-                # Aggregate across the selected training years for month m
                 if m in seasonal_pivot.index:
                     series = seasonal_pivot.loc[m, tyears]
                     agg = self._get_stat_func()
                     val = agg(series)
-                # If aggregator produced non-finite, fall back to last available train year
                 if not np.isfinite(val):
                     val = float(seasonal_pivot.loc[m, tyears[-1]])
         except Exception:
@@ -152,7 +181,6 @@ class ModelController:
         if s.empty:
             return s
         s2 = s.astype(float).copy()
-        # Pre-compute month aggregated statistics across training years
         month_stats = None
         if seasonal_pivot is not None and not seasonal_pivot.empty and tyears:
             try:
@@ -162,9 +190,7 @@ class ModelController:
                     == "median"
                     else np.nanmean
                 )
-                month_stats = seasonal_pivot.loc[:, tyears].agg(
-                    agg_func, axis=1
-                )  # index: 1..12
+                month_stats = seasonal_pivot.loc[:, tyears].agg(agg_func, axis=1)  # index: 1..12
                 month_stats = month_stats.astype(float)
             except Exception:
                 month_stats = None
@@ -179,7 +205,6 @@ class ModelController:
                 ):
                     fill = float(month_stats.loc[m])
                 if not np.isfinite(fill) and tyears:
-                    # last resort: last train year value for that month
                     try:
                         fill = float(seasonal_pivot.loc[m, tyears[-1]])
                     except Exception:
@@ -188,6 +213,15 @@ class ModelController:
         return s2
 
     def build_oof(self, B: SeriesState) -> OOFBundle:
+        """
+        Build out-of-fold predictions for each model across historical years.
+
+        Returns
+        -------
+        OOFBundle
+            Aggregated OOF arrays/dataframe and average per-model error metrics
+            using robust definitions (SMAPE, MASE, MAPE).
+        """
         years = B.history_years
         k_models = len(self.models)
         if len(years) < 2 or k_models == 0:
@@ -259,15 +293,13 @@ class ModelController:
                     safe_preds = preds.copy()
                     for i in range(len(safe_preds)):
                         if not np.isfinite(safe_preds[i]):
-                            m = i + 1
+                            m_i = i + 1
                             safe_preds[i] = self._fallback_month_means(
-                                B.seasonal_pivot_all, tyears, m
+                                B.seasonal_pivot_all, tyears, m_i
                             )
 
                     try:
-                        fold_MAPEs[mdl.name].append(
-                            mean_absolute_percentage_error(actuals, safe_preds)
-                        )
+                        fold_MAPEs[mdl.name].append(mape(actuals, safe_preds))
                     except Exception:
                         fold_MAPEs[mdl.name].append(np.nan)
                     try:
@@ -350,20 +382,23 @@ class ModelController:
         )
 
     def forecast_needed(
-        self,
-        B: SeriesState,
-        periods_full: int,
-        needed_dates: pd.DatetimeIndex,
-        seasonal_pivot_for_models: pd.DataFrame,
+        self, B: SeriesState, periods_full: int, needed_dates: pd.DatetimeIndex, seasonal_pivot_for_models: pd.DataFrame
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        """
+        Fit each model on the chosen training years and produce aligned point/CI series
+        for the required future timestamps.
+
+        Returns
+        -------
+        Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]
+            (df_fc, df_lo, df_hi) frames with per-model columns, indexed by needed_dates.
+        """
         preds: Dict[str, pd.Series] = {}
         los: Dict[str, pd.Series] = {}
         his: Dict[str, pd.Series] = {}
 
         current_train_years = getattr(self.config, "train_years", B.history_years)
-        safe_train_years: List[int] = (
-            current_train_years if current_train_years else B.history_years
-        )
+        safe_train_years: List[int] = current_train_years if current_train_years else B.history_years
 
         pb = ProgressBar(
             total=len(self.models),
@@ -437,6 +472,15 @@ class ModelController:
     def one_step_predict(
         self, df_train: pd.DataFrame, seasonal_pivot_for_mc: pd.DataFrame
     ) -> Dict[str, float]:
+        """
+        Produce one-step-ahead predictions for each registered model given a training
+        frame up to (and excluding) the prediction timestamp.
+
+        Returns
+        -------
+        Dict[str, float]
+            Mapping model name -> next-period forecast (float, possibly NaN if model fails).
+        """
         row: Dict[str, float] = {}
         current_train_years = getattr(self.config, "train_years", []) or []
         with self.training_context(train_years=current_train_years, backtest_year=None):
@@ -444,11 +488,7 @@ class ModelController:
                 try:
                     mdl.fit(df_train, seasonal_pivot_for_mc)
                     one = mdl.predict(1)
-                    p = (
-                        float(one["forecast"].iloc[-1])
-                        if not one.empty
-                        else float("nan")
-                    )
+                    p = float(one["forecast"].iloc[-1]) if not one.empty else float("nan")
                 except Exception:
                     p = float("nan")
                 row[mdl.name] = p

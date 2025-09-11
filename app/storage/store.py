@@ -1,17 +1,28 @@
-# app/storage/store.py
 """
 ForecastStore: versioned storage for forecast runs, predictions, metrics, and state.
 
 Local filesystem implementation (default). Files per run:
-- meta.json           → run metadata (config digest, dataset fingerprint, as_of, etc.)
-- predictions.parquet → point forecasts + per-model + bounds (fallback CSV if parquet not available)
-- state.pkl           → serialized ensemble state (aggregation functional + residuals pools)
-- retro_metrics.json  → metrics computed retroactively vs actuals available now for a prior run
-- oof_summary.json    → per-model error summary from cross-validation (if provided)
+- meta.json            → run metadata (config digest, dataset fingerprint, as_of, etc.)
+- predictions.parquet  → point forecasts + per-model + bounds (fallback CSV if parquet not available)
+- state.pkl            → serialized ensemble state (aggregation functional + residuals pools)
+- retro_metrics.json   → metrics computed retroactively vs actuals available now for a prior run
+- oof_summary.json     → per-model error summary from cross-validation (if provided)
 
 Auxiliary:
-- LATEST              → text file containing latest run_id for a series/year
+- LATEST               → text file containing latest run_id for a series/year
 - metrics_history.parquet (or CSV) → cumulative history of retro metrics per run
+
+SECURITY WARNING
+----------------
+state.pkl is a Python pickle intended to be read by this application only.
+Never load pickles from untrusted sources. If you need a portable artifact,
+use the CSV/Parquet/JSON outputs instead.
+
+Auditability
+------------
+The pipeline writes relevant configuration (including 'residual_ci_error_mode')
+to meta.json. Use meta.json as the source of truth when inspecting the semantics
+of stored residual pools and CIs across runs.
 """
 
 from __future__ import annotations

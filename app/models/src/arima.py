@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+from collections import OrderedDict
 from itertools import product
-from typing import Dict, Tuple, List
+from typing import Dict, Tuple, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -35,7 +36,6 @@ def _series_fingerprint(ts: pd.Series) -> str:
         return "empty"
     idx_ns = ts.index.view("int64").astype(np.int64)
     vals = ts.astype(float).to_numpy(dtype=np.float64, copy=False)
-    # Interleave bytes for stability
     buf = np.column_stack([idx_ns, vals]).tobytes(order="C")
     return hashlib.sha256(buf).hexdigest()
 
@@ -47,23 +47,49 @@ class ARIMAModel(ForecastModel):
 
     Enhancements
     ------------
-    - Cache key now includes a series fingerprint (index+values), not just train_years.
-      This prevents cross-series leakage of parameters when two series share the same
-      training years but have different data.
+    - Cache key includes a series fingerprint (index+values), not just train_years.
     - Adaptive grid for short histories.
-    - Sequential search uses early stopping (patience) when AIC does not improve.
-    - Parallel branch unchanged; use when parallel_jobs > 1.
+    - Early stopping (patience) in sequential search.
+    - Parallel branch supported with joblib.
     - CI quantiles respect global settings via conf_int(alpha) with
       alpha = 1 - (ci_upper_q - ci_lower_q).
+
+    New (2025-09-11)
+    ----------------
+    - Bounded LRU parameter cache with configurable max size. Prevents unbounded
+      growth when forecasting many distinct series. Exposes clear_cache() and
+      set_cache_maxsize().
     """
 
-    _param_cache: Dict[
-        Tuple[str, Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
-        Tuple[Tuple[int, int, int], Tuple[int, int, int, int]],
-    ] = {}
-    # key: (fingerprint, train_years, arima_p, arima_d, arima_q) -> (order, seasonal_order)
+    # LRU cache: key -> (order, seasonal_order)
+    _param_cache: (
+        "OrderedDict[Tuple, Tuple[Tuple[int, int, int], Tuple[int, int, int, int]]]"
+    ) = OrderedDict()
+    _cache_maxsize: int = 256  # default; can be overridden via config or setter
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        """Clear the parameter LRU cache."""
+        cls._param_cache.clear()
+
+    @classmethod
+    def set_cache_maxsize(cls, maxsize: int) -> None:
+        """Set the maximum size of the parameter LRU cache."""
+        cls._cache_maxsize = max(1, int(maxsize))
+        # Optionally trim immediately if needed
+        while len(cls._param_cache) > cls._cache_maxsize:
+            cls._param_cache.popitem(last=False)
 
     def fit(self, full_df, seasonal_pivot=None):
+        # LRU cache size override from config (optional)
+        maxsize = getattr(self.config, "arima_cache_maxsize", None)
+        if (
+            isinstance(maxsize, int)
+            and maxsize > 0
+            and maxsize != self.__class__._cache_maxsize
+        ):
+            self.__class__.set_cache_maxsize(maxsize)
+
         ts = full_df.set_index("ds")["y"].asfreq("MS")
         self._last_date = ts.index.max()
         n_obs = int(ts.shape[0])
@@ -108,11 +134,11 @@ class ARIMAModel(ForecastModel):
             tuple(q_range),
         )
 
-        if (
-            key in self.__class__._param_cache
-            and self.__class__._param_cache[key] in tasks
-        ):
-            order, seas = self.__class__._param_cache[key]
+        cached = self.__class__._param_cache.get(key, None)
+        if cached is not None and cached in tasks:
+            # Cache hit: touch the entry (LRU)
+            self.__class__._param_cache.move_to_end(key, last=True)
+            order, seas = cached
         else:
 
             def _aic_score(order, seas):
@@ -157,7 +183,10 @@ class ARIMAModel(ForecastModel):
                 else:
                     order, seas = min(valid, key=lambda x: x[2])[:2]
 
+            # Update LRU cache
             self.__class__._param_cache[key] = (order, seas)
+            if len(self.__class__._param_cache) > self.__class__._cache_maxsize:
+                self.__class__._param_cache.popitem(last=False)
 
         self._res = SARIMAX(
             ts,
