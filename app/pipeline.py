@@ -1,0 +1,775 @@
+# app/pipeline.py
+"""
+Forecasting pipeline with Champion–Challenger selection, storage, evaluation,
+configurable fallback CI band for NP, model caching, reduced logging noise, and text progress bars.
+
+Updates/fixes in this version:
+- The Excel workbook writer is now executed when `config.write_excel_results` is True.
+- `_plot_and_csv` returns the plot path so the Excel writer can embed the chart.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import random
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Dict, List, Literal, Optional, Tuple
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.metrics import mean_absolute_percentage_error, mean_squared_error
+
+from .core.aggregation import (
+    AggregationFunctional,
+    BlendFunctional,
+    InverseErrorWeightsFunctional,
+    RandomTreesStackingFunctional,
+    RidgeStackingFunctional,
+    SimpleMeanFunctional,
+)
+from .core.ci import ResidualBootstrapCI
+from .core.online_weights import OnlineInverseErrorWeightsFunctional
+from .domain import ForecastOperator, ForecastResult, SeriesState
+from .evaluation.evaluator import Evaluator
+from .models import MODEL_REGISTRY, ModelController
+from .selection.aggregator_select import (
+    AggregatorFactory,
+    AggregatorSpec,
+    ChampionChallengerSelector,
+    OverfitGuard,
+)
+from .storage.store import ForecastStore
+
+
+@dataclass
+class ForecastConfig:
+    """
+    Configuration for the forecasting pipeline.
+
+    The defaults reflect a reasonable ensemble for seasonal monthly business series.
+    """
+
+    # Runtime
+    forecast_year: int = 2025
+    random_state: int = 42
+    log_level: str = "INFO"
+    external_log_level: str = "WARNING"  # quiet 3rd-party libs
+    configure_logging: bool = True
+
+    # Models
+    models: List[str] = field(
+        default_factory=lambda: [
+            "SeasonalNaive",
+            "NeuralProphet",
+            "MonteCarlo",
+            "ARIMA",
+            "Prophet",
+            "HoltWinters",
+        ]
+    )
+
+    # Ensemble selection
+    weighting_metric: Literal["SMAPE", "MAPE", "COMPOSITE"] = "SMAPE"
+    weighting_eps: float = 1e-9
+
+    aggregator_mode: Literal["FIXED", "AUTO_CC"] = "FIXED"
+    aggregator: Literal[
+        "SIMPLE_MEAN",
+        "INVERSE_ERROR",
+        "BLEND",
+        "RIDGE_STACKING",
+        "RANDOM_TREES_STACKING",
+        "ONLINE_INVERSE_ERROR",
+    ] = "BLEND"
+    blend_ratio: float = 0.5
+    ridge_alphas: List[float] = field(default_factory=lambda: [0.1, 1.0, 10.0])
+    rf_n_estimators: int = 200
+    rf_max_depth: Optional[int] = None
+    rf_min_samples_leaf: int = 2
+
+    # AUTO_CC candidates and validation
+    aggregator_candidates: List[Dict] = field(
+        default_factory=lambda: [
+            {"name": "BLEND", "params": {"alpha": 0.5}},
+            {"name": "INVERSE_ERROR", "params": {}},
+            {"name": "SIMPLE_MEAN", "params": {}},
+            {"name": "RIDGE_STACKING", "params": {"alphas": [0.1, 1.0, 10.0]}},
+            {"name": "RANDOM_TREES_STACKING", "params": {"n_estimators": 200}},
+            {"name": "ONLINE_INVERSE_ERROR", "params": {"decay": 0.8}},
+        ]
+    )
+    validation_tail_months: int = 4
+    overfit_ratio_tol: float = 0.35
+    overfit_abs_tol: float = 0.05
+    overfit_min_tail_months: int = 3
+    complexity_penalty: float = 0.02
+    top_k_challengers: int = 2
+
+    # CI
+    prefer_bootstrap_ci: bool = True
+    residual_ci_conditioning: bool = True
+    mc_simulations: int = 5000
+
+    # ARIMA/HW
+    arima_p: range = field(default_factory=lambda: range(0, 3))
+    arima_d: range = field(default_factory=lambda: range(0, 3))
+    arima_q: range = field(default_factory=lambda: range(0, 3))
+    hw_trend_options: List[Optional[str]] = field(
+        default_factory=lambda: ["add", "mul", None]
+    )
+    hw_seasonal_options: List[Optional[str]] = field(
+        default_factory=lambda: ["add", "mul", None]
+    )
+
+    # NeuralProphet
+    np_quantiles: List[float] = field(default_factory=lambda: [0.05, 0.5, 0.95, 0.99])
+    np_fallback_ci_pct: float = 0.20  # ±p% band when NP quantiles missing
+
+    # Parallelism (joblib)
+    parallel_jobs: int = 1
+
+    # Progress/UI
+    show_progress: bool = True
+    progress_width: int = 40
+
+    # Output
+    write_excel_results: bool = True
+
+
+def _build_fixed_aggregator(cfg: ForecastConfig) -> AggregationFunctional:
+    """
+    Construct a fixed aggregation functional from config.
+    """
+    name = cfg.aggregator
+    if name == "SIMPLE_MEAN":
+        return SimpleMeanFunctional()
+    if name == "INVERSE_ERROR":
+        return InverseErrorWeightsFunctional(eps=cfg.weighting_eps)
+    if name == "RIDGE_STACKING":
+        return RidgeStackingFunctional(alphas=cfg.ridge_alphas)
+    if name == "RANDOM_TREES_STACKING":
+        return RandomTreesStackingFunctional(
+            n_estimators=cfg.rf_n_estimators,
+            max_depth=cfg.rf_max_depth,
+            random_state=cfg.random_state,
+            min_samples_leaf=cfg.rf_min_samples_leaf,
+        )
+    if name == "ONLINE_INVERSE_ERROR":
+        return OnlineInverseErrorWeightsFunctional(eps=cfg.weighting_eps, decay=0.8)
+
+    # Default BLEND: InverseError + SimpleMean
+    A = InverseErrorWeightsFunctional(eps=cfg.weighting_eps)
+    B = SimpleMeanFunctional()
+    return BlendFunctional(A=A, B=B, alpha=cfg.blend_ratio)
+
+
+class EnsembleForecastOperator(ForecastOperator):
+    """
+    Implements F: SeriesState -> ForecastResult using an ensemble of models and
+    a selected aggregation functional (fixed or CC-selected).
+    """
+
+    def __init__(self, cfg: ForecastConfig):
+        self.cfg = cfg
+        self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
+        self.models = ModelController(cfg)
+        self.functional: AggregationFunctional = _build_fixed_aggregator(cfg)
+        self.per_model_error: Dict[str, float] = {}
+        self.residuals_all: np.ndarray = np.array([])
+        self.residuals_by_month: Dict[int, np.ndarray] = {
+            m: np.array([]) for m in range(1, 13)
+        }
+        self.oof_summary: Dict[str, Dict[str, float]] = {}
+        self.champion_spec: Optional[Dict] = None
+        self.leaderboard: Optional[List[Dict]] = None
+
+    # -------------------- Training --------------------
+
+    def fit(self, B: SeriesState) -> "EnsembleForecastOperator":
+        """
+        Fit constituent models, compute OOF residuals, and select/fit the aggregation functional.
+        """
+        from .models.controller import OOFBundle  # local import for type hints
+
+        bundle: OOFBundle = self.models.build_oof(B)
+
+        # Choose the per-model error used by inverse-error style aggregators
+        wm = self.cfg.weighting_metric.upper()
+        if wm == "MAPE":
+            self.per_model_error = bundle.avg_mape
+        elif wm == "COMPOSITE":
+            self.per_model_error = {
+                k: 0.5 * bundle.avg_smape[k] + 0.5 * bundle.avg_mase[k]
+                for k in bundle.avg_smape
+            }
+        else:
+            self.per_model_error = bundle.avg_smape
+
+        # Champion–Challenger selection (optional)
+        if self.cfg.aggregator_mode == "AUTO_CC":
+            specs = [
+                AggregatorSpec(name=str(s["name"]), params=dict(s.get("params", {})))
+                for s in self.cfg.aggregator_candidates
+            ]
+            L = max(1, int(self.cfg.validation_tail_months))
+            oof_df = bundle.oof_df.copy()
+            tail_df = oof_df.iloc[-L:] if not oof_df.empty else oof_df
+
+            guard = OverfitGuard(
+                ratio_tol=self.cfg.overfit_ratio_tol,
+                abs_tol=self.cfg.overfit_abs_tol,
+                min_tail_months=self.cfg.overfit_min_tail_months,
+                complexity_penalty=self.cfg.complexity_penalty,
+            )
+            selector = ChampionChallengerSelector(guard)
+            sel = selector.select(
+                specs=specs,
+                X=bundle.X,
+                y=bundle.y,
+                model_names=self.models.model_names,
+                per_model_error=self.per_model_error,
+                oof_df=oof_df,
+                tail_df=tail_df,
+            )
+            self.champion_spec = {
+                "name": sel.champion.name,
+                "params": sel.champion.params,
+            }
+            self.leaderboard = [
+                {
+                    "name": s.spec.name,
+                    "params": s.spec.params,
+                    "oof_smape": s.oof_smape,
+                    "tail_smape": s.tail_smape,
+                    "generalization_gap": s.generalization_gap,
+                    "complexity": s.complexity,
+                    "penalized_score": s.penalized_score,
+                    "flagged_overfit": s.flagged_overfit,
+                }
+                for s in sel.leaderboard
+            ]
+            self.functional = AggregatorFactory.create(sel.champion)
+
+        # Fit the chosen functional
+        self.functional.fit(
+            bundle.X, bundle.y, self.models.model_names, self.per_model_error
+        )
+
+        # Collect residuals for bootstrap CI
+        if bundle.X.shape[0] > 0:
+            M_df = pd.DataFrame(bundle.X, columns=self.models.model_names)
+            ens_oof = self.functional.aggregate(M_df).values
+            residuals = bundle.y - ens_oof
+        else:
+            residuals = np.array([], dtype=float)
+
+        self.residuals_all = residuals
+        months_arr = bundle.months
+        self.residuals_by_month = {m: np.array([]) for m in range(1, 13)}
+        if len(months_arr) == len(residuals) and len(residuals) > 0:
+            for m in range(1, 13):
+                mask = months_arr == m
+                self.residuals_by_month[m] = (
+                    residuals[mask] if np.any(mask) else np.array([])
+                )
+
+        self.oof_summary = {
+            "avg_mape": {k: float(v) for k, v in bundle.avg_mape.items()},
+            "avg_smape": {k: float(v) for k, v in bundle.avg_smape.items()},
+            "avg_mase": {k: float(v) for k, v in bundle.avg_mase.items()},
+        }
+
+        # Compact, useful logs
+        self.logger.info("Model,AvgMAPE,AvgSMAPE,AvgMASE")
+        for name in self.models.model_names:
+            self.logger.info(
+                f"{name},{self.oof_summary['avg_mape'][name]:.4f},"
+                f"{self.oof_summary['avg_smape'][name]:.4f},"
+                f"{self.oof_summary['avg_mase'][name]:.4f}"
+            )
+        agg_name = self.functional.get_name()
+        self.logger.info(
+            "Aggregation: %s | Mode: %s | Weighting metric: %s",
+            agg_name,
+            self.cfg.aggregator_mode,
+            self.cfg.weighting_metric,
+        )
+        if self.leaderboard:
+            self.logger.info("Champion–Challenger leaderboard (penalized_score asc):")
+            for r in self.leaderboard[: self.cfg.top_k_challengers + 1]:
+                self.logger.info(
+                    " - %s gap=%.4f tail=%.4f oof=%.4f penalized=%.4f %s",
+                    r["name"],
+                    r["generalization_gap"],
+                    r["tail_smape"],
+                    r["oof_smape"],
+                    r["penalized_score"],
+                    "OVERFIT!" if r["flagged_overfit"] else "",
+                )
+
+        return self
+
+    # -------------------- Forecasting --------------------
+
+    def forecast(self, B: SeriesState) -> ForecastResult:
+        """
+        Produce per-month forecasts for the missing months of the forecast year.
+        """
+        fy = B.forecast_year
+        missing_months = [
+            int(m)
+            for m, v in B.seasonal_pivot_all[fy].items()
+            if isinstance(v, float) and np.isnan(v)
+        ]
+        needed_dates = pd.DatetimeIndex(
+            [pd.to_datetime(f"{fy}-{m:02d}-01") for m in missing_months], name="ds"
+        ).sort_values()
+
+        # If nothing missing, echo actuals
+        if len(needed_dates) == 0:
+            df_act = B.seasonal_pivot_all[fy].copy()
+            idx = pd.DatetimeIndex(
+                [pd.to_datetime(f"{fy}-{m:02d}-01") for m in df_act.index], name="ds"
+            )
+            df_fc = pd.DataFrame({"Ensemble": df_act.values}, index=idx)
+            df_lo = df_fc.copy()
+            df_hi = df_fc.copy()
+            df_fc["High_Midpoint"] = df_fc["Ensemble"]
+            df_fc["Low_Midpoint"] = df_fc["Ensemble"]
+            return ForecastResult(df_fc=df_fc, df_lo=df_lo, df_hi=df_hi)
+
+        # Determine forecast horizon relative to last observed date
+        last = B.last_observed_date
+        end = pd.to_datetime(f"{fy}-12-01")
+        periods_full = max(0, (end.year - last.year) * 12 + (end.month - last.month))
+
+        # Include partial current-year actuals in model training pivots if present
+        train_years_for_models = B.history_years.copy()
+        if B.seasonal_pivot_all[fy].notna().any():
+            train_years_for_models.append(fy)
+        seasonal_pivot_for_models = B.seasonal_pivot_all[train_years_for_models]
+
+        # Per-model point and bound predictions
+        df_fc_models, df_lo_models, df_hi_models = self.models.forecast_needed(
+            B, periods_full, needed_dates, seasonal_pivot_for_models
+        )
+
+        # Aggregate point forecasts
+        ensemble_series = self.functional.aggregate(df_fc_models)
+        df_fc = df_fc_models.copy()
+        df_fc["Ensemble"] = np.clip(ensemble_series.values, 0, None)
+
+        # Aggregate bounds (bootstrap CI preferred)
+        df_lo = df_lo_models.copy()
+        df_hi = df_hi_models.copy()
+        if self.cfg.prefer_bootstrap_ci and len(self.residuals_all) > 10:
+            ci = ResidualBootstrapCI(
+                simulations=self.cfg.mc_simulations,
+                random_state=self.cfg.random_state,
+                condition_by_month=self.cfg.residual_ci_conditioning,
+            ).compute(
+                index=needed_dates,
+                ensemble_point_forecast=df_fc["Ensemble"],
+                residuals_all=self.residuals_all,
+                residuals_by_month=self.residuals_by_month,
+            )
+            df_lo["Ensemble"] = np.clip(ci["low"].values, 0, None)
+            df_hi["Ensemble"] = np.clip(ci["high"].values, 0, None)
+        else:
+            lo_series = self.functional.aggregate(df_lo_models)
+            hi_series = self.functional.aggregate(df_hi_models)
+            df_lo["Ensemble"] = np.clip(lo_series.values, 0, None)
+            df_hi["Ensemble"] = np.clip(hi_series.values, 0, None)
+
+        # Respect known actuals for any needed dates (defensive)
+        for ds in df_fc.index:
+            m = int(ds.month)
+            actual = B.seasonal_pivot_all.at[m, fy]
+            if not (isinstance(actual, float) and np.isnan(actual)):
+                df_fc.loc[ds, :] = actual
+                df_lo.loc[ds, :] = actual
+                df_hi.loc[ds, :] = actual
+
+        # Midpoint helpers (for consumer UIs)
+        df_fc["High_Midpoint"] = (df_fc["Ensemble"] + df_hi["Ensemble"]) / 2.0
+        df_fc["Low_Midpoint"] = (df_fc["Ensemble"] + df_lo["Ensemble"]) / 2.0
+        return ForecastResult(df_fc=df_fc, df_lo=df_lo, df_hi=df_hi)
+
+
+class ForecastPipeline:
+    """
+    High-level, reproducible forecast pipeline:
+      - Seeds RNGs
+      - Fits operator
+      - Runs incremental backtests for quick diagnostics
+      - Writes artifacts (CSV/PNG/Excel)
+      - Persists meta, state, predictions, OOF summary, retro metrics
+    """
+
+    def __init__(self, config: ForecastConfig):
+        if config.configure_logging:
+            logging.basicConfig(
+                level=getattr(config, "log_level", "INFO"),
+                format="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
+            )
+            # Quiet down noisy external libs
+            ext_level = getattr(
+                logging, str(config.external_log_level).upper(), logging.WARNING
+            )
+            for name in [
+                "NP",
+                "prophet",
+                "cmdstanpy",
+                "matplotlib",
+                "statsmodels",
+                "filelock",
+            ]:
+                logging.getLogger(name).setLevel(ext_level)
+                # NeuralProphet sub-loggers
+                logging.getLogger("NP.forecaster").setLevel(ext_level)
+                logging.getLogger("NP.df_utils").setLevel(ext_level)
+                logging.getLogger("NP.config").setLevel(ext_level)
+                logging.getLogger("NP.utils").setLevel(ext_level)
+
+        self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
+
+        # Reproducible randomness
+        np.random.seed(config.random_state)
+        random.seed(config.random_state)
+        try:
+            import torch  # type: ignore
+
+            torch.manual_seed(config.random_state)
+        except Exception:
+            pass
+
+        self.config = config
+        self.operator = EnsembleForecastOperator(config)
+        self.evaluator = Evaluator()
+
+    # -------------------- Diagnostics --------------------
+
+    def incremental_backtests(
+        self, B: SeriesState, functional: AggregationFunctional
+    ) -> None:
+        """
+        Fast, incremental tail diagnostics for each historical year using the chosen functional.
+        """
+        years = list(B.seasonal_pivot_all.columns)
+        if not years:
+            return
+        min_year = min(years)
+
+        for y in years:
+            if y == min_year:
+                continue
+            ser = B.seasonal_pivot_all[y].dropna()
+            if ser.empty:
+                continue
+
+            # Progress bar replaces per-month info logs
+            total = len(ser.index)
+            from .utils.progress import ProgressBar
+
+            pb = ProgressBar(
+                total=total,
+                width=getattr(self.config, "progress_width", 40),
+                desc=f"IncBT {y}",
+                enable=getattr(self.config, "show_progress", True),
+            )
+
+            months_known = sorted(ser.index.tolist())
+            preds: List[float] = []
+            acts: List[float] = []
+
+            train_years = [h for h in B.history_years if h < y]
+            sp_for_mc = (
+                B.seasonal_pivot_all[train_years]
+                if len(train_years)
+                else pd.DataFrame()
+            )
+
+            for m in months_known:
+                df_train = B.full_df_all[B.full_df_all["ds"].dt.year < y].copy()
+                for pm in months_known:
+                    if pm < m:
+                        df_train = pd.concat(
+                            [
+                                df_train,
+                                pd.DataFrame(
+                                    [
+                                        {
+                                            "ds": pd.to_datetime(
+                                                f"{y}-{int(pm):02d}-01"
+                                            ),
+                                            "y": float(B.seasonal_pivot_all.at[pm, y]),
+                                        }
+                                    ]
+                                ),
+                            ],
+                            ignore_index=True,
+                        )
+                df_train = df_train.sort_values("ds").reset_index(drop=True)
+
+                model_point = self.operator.models.one_step_predict(df_train, sp_for_mc)
+                row_df = pd.DataFrame(
+                    [model_point], index=[pd.to_datetime(f"{y}-{m:02d}-01")]
+                )
+                ens = float(functional.aggregate(row_df).iloc[0])
+
+                actual = float(ser.at[m])
+                preds.append(ens)
+                acts.append(actual)
+                pb.update(1)
+
+            pb.close()
+
+            if len(preds) > 0 and np.all(np.isfinite(preds)):
+                cm = mean_absolute_percentage_error(acts, preds) * 100
+                cr = np.sqrt(mean_squared_error(acts, preds))
+                self.logger.info("Incremental %s: MAPE%%=%.2f, RMSE=%.2f", y, cm, cr)
+            else:
+                self.logger.info("Incremental %s: insufficient predictions.", y)
+
+    # -------------------- Artifacts --------------------
+
+    def _plot_and_csv(
+        self, series_id: str, fy: int, F: ForecastResult, out_dir: str
+    ) -> str:
+        """
+        Write plot (PNG) and CSV artifacts for a run.
+
+        Returns
+        -------
+        str
+            Absolute path to the saved PNG file (for embedding in Excel).
+        """
+        os.makedirs(out_dir, exist_ok=True)
+
+        plt.figure(figsize=(12, 6))
+        plt.fill_between(
+            [int(pd.to_datetime(d).month) for d in F.df_lo.index],
+            F.df_lo["Ensemble"].values,
+            F.df_hi["Ensemble"].values,
+            color="gray",
+            alpha=0.3,
+            label="Ensemble CI",
+        )
+        plt.plot(
+            [int(pd.to_datetime(d).month) for d in F.df_fc.index],
+            F.df_fc["Ensemble"].values,
+            marker="o",
+            color="black",
+            label="Ensemble",
+        )
+
+        styles = {name: meta["style"] for name, meta in MODEL_REGISTRY.items()}
+        styles["High_Midpoint"] = ("dashdot", "purple")
+        styles["Low_Midpoint"] = ("dashdot", "brown")
+
+        for name in F.df_fc.columns:
+            if name == "Ensemble":
+                continue
+            ls, col = styles.get(name, ("solid", "gray"))
+            plt.plot(
+                [int(pd.to_datetime(d).month) for d in F.df_fc.index],
+                F.df_fc[name].values,
+                marker="o",
+                linestyle=ls,
+                color=col,
+                label=name,
+            )
+
+        plt.title(f"{fy} Ensemble Forecast for {series_id}")
+        plt.xlabel("Month")
+        plt.ylabel("Amount ($)")
+        plt.xticks(range(1, 13))
+        plt.legend()
+        plt.grid(True)
+        plt.tight_layout()
+
+        plot_file = os.path.join(out_dir, "forecast_plot.png")
+        plt.savefig(plot_file, dpi=300, bbox_inches="tight")
+        plt.close()
+
+        # CSV table
+        hdr = ["Month", "Ensemble", "HighMidpoint", "LowMidpoint", "Low", "High"]
+        model_cols = [
+            c
+            for c in F.df_fc.columns
+            if c not in ["Ensemble", "High_Midpoint", "Low_Midpoint"]
+        ]
+        csv_file = os.path.join(out_dir, "forecast.csv")
+        lines = [",".join(hdr + model_cols)]
+        for ds in F.df_fc.index:
+            month_num = int(pd.to_datetime(ds).month)
+            values = [
+                month_num,
+                f"{F.df_fc.loc[ds, 'Ensemble']:.2f}",
+                f"{F.df_fc.loc[ds, 'High_Midpoint']:.2f}",
+                f"{F.df_fc.loc[ds, 'Low_Midpoint']:.2f}",
+                f"{F.df_lo.loc[ds, 'Ensemble']:.2f}",
+                f"{F.df_hi.loc[ds, 'Ensemble']:.2f}",
+            ] + [f"{F.df_fc.loc[ds, c]:.2f}" for c in model_cols]
+            lines.append(",".join(map(str, values)))
+        annual, annual_l, annual_h = F.annual_summary()
+        lines.extend(
+            ["", f"Annual: ${annual:.2f} (CI: ${annual_l:.2f} - ${annual_h:.2f})"]
+        )
+        with open(csv_file, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+
+        return plot_file
+
+    # -------------------- Orchestration --------------------
+
+    def run(
+        self, state: SeriesState, save_dir: Optional[str] = "forecasts"
+    ) -> ForecastResult:
+        """
+        Execute a full forecast run for a given SeriesState.
+
+        Returns
+        -------
+        ForecastResult
+            The ensemble forecast with per-model columns and CIs.
+        """
+        # Reduce noise from optional libs during runs
+        import warnings
+
+        warnings.filterwarnings("ignore")
+
+        store = ForecastStore(base_dir=save_dir or "forecasts")
+        prev = (
+            store.load_state(state.series_id, state.forecast_year) if save_dir else None
+        )
+
+        # Train operator and optionally merge past residual pools to stabilize CIs
+        self.operator.fit(state)
+        if prev and isinstance(prev.get("residuals_all"), np.ndarray):
+            if len(self.operator.residuals_all) < 10 and len(prev["residuals_all"]) > 0:
+                self.operator.residuals_all = np.concatenate(
+                    [prev["residuals_all"], self.operator.residuals_all]
+                )[-500:]
+            if prev.get("residuals_by_month"):
+                for m in range(1, 13):
+                    old = np.array(prev["residuals_by_month"].get(m, []))
+                    cur = np.array(self.operator.residuals_by_month.get(m, []))
+                    if len(cur) < 3 and len(old) > 0:
+                        self.operator.residuals_by_month[m] = old
+
+        # Quick incremental backtests
+        self.incremental_backtests(state, self.operator.functional)
+
+        # Forecast
+        result = self.operator.forecast(state)
+
+        # Persist artifacts & metadata
+        run_id = ForecastStore.new_run_id()
+        if save_dir:
+            out_dir = store.run_dir(state.series_id, state.forecast_year, run_id)
+            os.makedirs(out_dir, exist_ok=True)
+
+            plot_file = self._plot_and_csv(
+                state.series_id, state.forecast_year, result, str(out_dir)
+            )
+
+            # NEW: write/update the multi-sheet Excel workbook (config gated)
+            if self.config.write_excel_results:
+                from .io.exporters import ExcelResultsWriter
+
+                hdr = [
+                    "Month",
+                    "Ensemble",
+                    "HighMidpoint",
+                    "LowMidpoint",
+                    "Low",
+                    "High",
+                ]
+                model_cols = [
+                    c
+                    for c in result.df_fc.columns
+                    if c not in ["Ensemble", "High_Midpoint", "Low_Midpoint"]
+                ]
+                annual, annual_l, annual_h = result.annual_summary()
+                ExcelResultsWriter(self.config.forecast_year).write(
+                    sheet_name=state.series_id,
+                    header=hdr,
+                    df_fc=result.df_fc,
+                    df_lo=result.df_lo,
+                    df_hi=result.df_hi,
+                    model_cols=model_cols,
+                    annual=annual,
+                    annual_l=annual_l,
+                    annual_h=annual_h,
+                    plot_file=plot_file,
+                )
+
+            meta = store.build_meta(
+                series_id=state.series_id,
+                year=state.forecast_year,
+                as_of=datetime.utcnow().isoformat() + "Z",
+                config={
+                    "aggregator_mode": self.config.aggregator_mode,
+                    "aggregator": self.config.aggregator,
+                    "aggregator_candidates": self.config.aggregator_candidates,
+                    "validation_tail_months": self.config.validation_tail_months,
+                    "overfit_ratio_tol": self.config.overfit_ratio_tol,
+                    "overfit_abs_tol": self.config.overfit_abs_tol,
+                    "models": self.config.models,
+                    "np_fallback_ci_pct": self.config.np_fallback_ci_pct,
+                },
+                dataset_fingerprint=store.dataset_fingerprint_from_tidy(
+                    state.full_df_all
+                ),
+                training_years=state.history_years,
+                model_names=self.operator.models.model_names,
+                git_commit=os.getenv("GIT_COMMIT", None),
+            )
+
+            preds_for_store = result.df_fc.copy()
+            preds_for_store["Low"] = result.df_lo["Ensemble"]
+            preds_for_store["High"] = result.df_hi["Ensemble"]
+            preds_for_store = (
+                preds_for_store.reset_index()
+                .rename(columns={"ds": "ds"})
+                .set_index("ds")
+            )
+
+            state_obj: Dict[str, object] = {
+                "functional_name": self.operator.functional.get_name(),
+                "residuals_all": self.operator.residuals_all,
+                "residuals_by_month": self.operator.residuals_by_month,
+                "functional_state": getattr(
+                    self.operator.functional, "get_state", lambda: None
+                )(),
+                "champion_spec": self.operator.champion_spec,
+                "leaderboard": self.operator.leaderboard,
+            }
+
+            store.save_run(
+                series_id=state.series_id,
+                year=state.forecast_year,
+                run_id=run_id,
+                meta=meta,
+                predictions=preds_for_store,
+                state_obj=state_obj,
+                oof_summary=self.operator.oof_summary,
+            )
+
+            # Retro evaluation for previous run (if present)
+            retro = self.evaluator.retro_evaluate_previous(store, state, run_id)
+            if retro:
+                self.logger.info(
+                    "Retro metrics for previous run %s: months=%d, MAPE=%.4f, SMAPE=%.4f, RMSE=%.4f",
+                    retro["run_id_evaluated"],
+                    retro["months_evaluated"],
+                    retro["mape"],
+                    retro["smape"],
+                    retro["rmse"],
+                )
+
+        return result

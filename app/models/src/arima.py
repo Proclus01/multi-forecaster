@@ -1,0 +1,102 @@
+# app/models/src/arima.py
+from __future__ import annotations
+
+from itertools import product
+from typing import Dict, Tuple
+
+import numpy as np
+import pandas as pd
+from joblib import Parallel, delayed, parallel_backend
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+
+from ..base import ForecastModel
+from ..registry import register_model
+
+
+@register_model(style=("dashdot", "C2"))
+class ARIMAModel(ForecastModel):
+    """
+    SARIMAX with simple AIC grid search and parameter cache keyed by train_years tuple.
+
+    Parallelization:
+      - Controlled by config.parallel_jobs (default 1 = sequential).
+      - When >1, uses joblib loky backend. For small datasets or Python 3.13/macOS,
+        sequential is recommended to avoid noisy ResourceTracker shutdown warnings.
+    """
+    _param_cache: Dict[Tuple[int, ...], Tuple[Tuple[int, int, int], Tuple[int, int, int, int]]] = {}
+
+    def fit(self, full_df, seasonal_pivot=None):
+        ts = full_df.set_index("ds")["y"].asfreq("MS")
+        self._last_date = ts.index.max()
+        n_obs = int(ts.shape[0])
+
+        # Adaptive grid
+        if n_obs < 36:
+            p_range = [p for p in self.config.arima_p if p <= 1]
+            d_range = [d for d in self.config.arima_d if d <= 1]
+            q_range = [q for q in self.config.arima_q if q <= 1]
+            seasonal_p_range = seasonal_d_range = seasonal_q_range = [0, 1]
+        else:
+            p_range = list(self.config.arima_p)
+            d_range = list(self.config.arima_d)
+            q_range = list(self.config.arima_q)
+            seasonal_p_range = p_range
+            seasonal_d_range = d_range
+            seasonal_q_range = q_range
+
+        pdq = list(product(p_range, d_range, q_range))
+        seasonal_pdq = [(P, D, Q, 12) for P, D, Q in product(seasonal_p_range, seasonal_d_range, seasonal_q_range)]
+
+        def _is_feasible(order, seas, n):
+            p, d, q = order
+            P, D, Q, _ = seas
+            return n >= 2 * (p + q + P + Q + 1)
+
+        tasks = [(o, s) for o in pdq for s in seasonal_pdq if _is_feasible(o, s, n_obs)]
+
+        cache_key = tuple(sorted(getattr(self.config, "train_years", []) or []))
+        if cache_key in self.__class__._param_cache and self.__class__._param_cache[cache_key] in tasks:
+            order, seas = self.__class__._param_cache[cache_key]
+        else:
+            def _aic_score(order, seas):
+                try:
+                    res = SARIMAX(
+                        ts, order=order, seasonal_order=seas, enforce_stationarity=False, enforce_invertibility=False
+                    ).fit(disp=False)
+                    return (order, seas, float(res.aic))
+                except Exception:
+                    return (order, seas, float("inf"))
+
+            # Select parallelism strategy
+            n_jobs = int(getattr(self.config, "parallel_jobs", 1) or 1)
+            if n_jobs == 1:
+                results = [_aic_score(o, s) for o, s in tasks]
+            else:
+                with parallel_backend("loky", inner_max_num_threads=1):
+                    results = Parallel(n_jobs=n_jobs)(
+                        delayed(_aic_score)(o, s) for o, s in tasks
+                    )
+
+            valid = [r for r in results if np.isfinite(r[2])]
+            if not valid:
+                order, seas = (0, 1, 0), (0, 1, 0, 12)
+            else:
+                order, seas = min(valid, key=lambda x: x[2])[:2]
+            self.__class__._param_cache[cache_key] = (order, seas)
+
+        self._res = SARIMAX(
+            ts, order=order, seasonal_order=seas, enforce_stationarity=False, enforce_invertibility=False
+        ).fit(disp=False)
+
+    def predict(self, periods):
+        idx = pd.date_range(self._last_date + pd.offsets.MonthBegin(1), periods=periods, freq="MS")
+        if periods <= 0:
+            return pd.DataFrame({"forecast": [], "ci_lower": [], "ci_upper": []}, index=pd.DatetimeIndex([], name="ds"))
+
+        fc_obj = self._res.get_forecast(steps=periods)
+        pm = np.clip(fc_obj.predicted_mean.values, 0, None)
+        ci = fc_obj.conf_int(alpha=0.10).clip(lower=0)
+        return pd.DataFrame(
+            {"forecast": pm, "ci_lower": ci.iloc[:, 0].values, "ci_upper": ci.iloc[:, 1].values},
+            index=idx,
+        ).rename_axis("ds")
