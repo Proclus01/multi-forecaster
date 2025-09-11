@@ -1,4 +1,3 @@
-# app/models/src/neuralprophet_model.py
 from __future__ import annotations
 
 import os
@@ -42,20 +41,62 @@ def _pick_column(fc: pd.DataFrame, candidates: List[str]) -> Optional[np.ndarray
     return None
 
 
+def _format_quantile_label(q: float) -> str:
+    """
+    NeuralProphet prediction columns are often labelled like:
+      'yhat1 5.0%', 'yhat 95.0%', etc.
+    """
+    return f"{q * 100:.1f}%"
+
+
 def _scan_for_forecast_columns(
     fc: pd.DataFrame,
+    prefer_lower_q: float = 0.05,
+    prefer_upper_q: float = 0.95,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """
+    Robustly extract yhat, lower, and upper arrays from a NeuralProphet forecast frame
+    across versions and quantile label variants.
+
+    We prioritize columns that match the configured quantiles, then fall back to common defaults.
+    """
     cols = list(fc.columns)
+
+    # Candidates for point forecast
     yhat = _pick_column(fc, ["yhat1", "yhat"])
-    lo = _pick_column(fc, ["yhat1 5.0%", "yhat 5.0%", "yhat1 2.5%", "yhat 2.5%"])
-    hi = _pick_column(fc, ["yhat1 95.0%", "yhat 95.0%", "yhat1 97.5%", "yhat 97.5%"])
     if yhat is None:
-        yhat = _pick_column(fc, ["yhat1 50.0%", "yhat 50.0%", "yhat1 0.5", "yhat 0.5"])
+        yhat = _pick_column(fc, ["yhat1 50.0%", "yhat 50.0%"])
+
+    # Preferred quantile labels
+    lo_label = _format_quantile_label(prefer_lower_q)
+    hi_label = _format_quantile_label(prefer_upper_q)
+
+    lo_candidates = [
+        f"yhat1 {lo_label}",
+        f"yhat {lo_label}",
+        "yhat1 5.0%",
+        "yhat 5.0%",
+        "yhat1 2.5%",
+        "yhat 2.5%",
+    ]
+    hi_candidates = [
+        f"yhat1 {hi_label}",
+        f"yhat {hi_label}",
+        "yhat1 95.0%",
+        "yhat 95.0%",
+        "yhat1 97.5%",
+        "yhat 97.5%",
+    ]
+
+    lo = _pick_column(fc, lo_candidates)
+    hi = _pick_column(fc, hi_candidates)
+
+    # Ultimate fallbacks if point not found: pick any column starting with yhat
     if yhat is None:
-        # fall back to any column starting with yhat
         candidates = [c for c in cols if c.lower().startswith("yhat")]
         if candidates:
             yhat = fc[candidates[0]].to_numpy()
+
     return yhat, lo, hi
 
 
@@ -67,6 +108,8 @@ class NeuralProphetModel(ForecastModel):
       - Robust column extraction across NP versions
       - Fallback CI band controlled by config.np_fallback_ci_pct (±p%) or MAD-based band when quantiles missing
       - Model caching keyed by training snapshot to avoid repeated refits in CV/final fit
+      - Global CI quantiles respected when quantile columns are available or when
+        creating the model (we ensure lower/upper quantiles are requested).
     """
 
     # cache: key=(train_years tuple, start_ns, end_ns, n_rows) → (model, last_date_ns)
@@ -129,8 +172,18 @@ class NeuralProphetModel(ForecastModel):
             self._last_date = pd.to_datetime(cached[1])
             return
 
+        # Ensure requested quantiles include global lower/upper
+        cfg_qs = list(getattr(self.config, "np_quantiles", [])) or [0.05, 0.5, 0.95]
+        low_q = float(getattr(self.config, "ci_lower_q", 0.05))
+        up_q = float(getattr(self.config, "ci_upper_q", 0.95))
+        for q in [low_q, 0.5, up_q]:
+            if q not in cfg_qs:
+                cfg_qs.append(q)
+        # Deduplicate and sort
+        cfg_qs = sorted(set(float(q) for q in cfg_qs))
+
         m = NeuralProphet(
-            quantiles=getattr(self.config, "np_quantiles", [0.05, 0.5, 0.95]),
+            quantiles=cfg_qs,
             yearly_seasonality=True,
         )
 
@@ -151,13 +204,17 @@ class NeuralProphetModel(ForecastModel):
             return np.full(len(idx), np.nan, dtype=float)
         out = np.full(len(idx), np.nan, dtype=float)
         try:
-            month_means = self._sp_ref.mean(axis=1).astype(float)
+            stat = str(getattr(self.config, "month_fallback_stat", "mean")).lower()
+            if stat == "median":
+                month_stats = self._sp_ref.median(axis=1).astype(float)
+            else:
+                month_stats = self._sp_ref.mean(axis=1).astype(float)
         except Exception:
             return out
         for i, ds in enumerate(idx):
             m = int(pd.to_datetime(ds).month)
-            if m in month_means.index and np.isfinite(month_means.loc[m]):
-                out[i] = float(month_means.loc[m])
+            if m in month_stats.index and np.isfinite(month_stats.loc[m]):
+                out[i] = float(month_stats.loc[m])
         return out
 
     def predict(self, periods: int) -> pd.DataFrame:
@@ -188,7 +245,12 @@ class NeuralProphetModel(ForecastModel):
                 index=idx,
             ).rename_axis("ds")
 
-        yhat, lo, hi = _scan_for_forecast_columns(fc)
+        # Extract preferred quantiles
+        low_q = float(getattr(self.config, "ci_lower_q", 0.05))
+        up_q = float(getattr(self.config, "ci_upper_q", 0.95))
+        yhat, lo, hi = _scan_for_forecast_columns(
+            fc, prefer_lower_q=low_q, prefer_upper_q=up_q
+        )
 
         yhat_arr = np.array(
             yhat if yhat is not None else np.full(len(fc), np.nan), dtype=float
@@ -222,9 +284,13 @@ class NeuralProphetModel(ForecastModel):
                 med = float(np.median(finite_y))
                 mad = float(np.median(np.abs(finite_y - med)))
                 mad_std = 1.4826 * mad
-                z = 1.645  # ~90% interval
-                lo_fb = np.clip(yhat_arr - z * mad_std, 0, None)
-                hi_fb = np.clip(yhat_arr + z * mad_std, 0, None)
+                # For non-symmetric requests we still use symmetric MAD-based band
+                z_low = z_up = 1.645  # ~90% interval default
+                # If configured quantiles are common (e.g., 0.05/0.95), adjust z approx
+                if abs(low_q - 0.05) < 1e-6 and abs(up_q - 0.95) < 1e-6:
+                    z_low = z_up = 1.645
+                lo_fb = np.clip(yhat_arr - z_low * mad_std, 0, None)
+                hi_fb = np.clip(yhat_arr + z_up * mad_std, 0, None)
             else:
                 lo_fb = (1.0 - pct) * yhat_arr
                 hi_fb = (1.0 + pct) * yhat_arr

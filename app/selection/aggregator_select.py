@@ -4,10 +4,9 @@ Champion–Challenger selection for aggregation functionals.
 
 Enhancements
 ------------
-- Adds a minimum model-coverage constraint (min_models_covered) to avoid selecting
-  functionals that only work on a narrow subset of models in the tail window.
-- Adds a stability tie-breaker using tail residual variance (very small weight).
-- Retains overfit guard (ratio/absolute gap) and complexity penalty.
+- tie_breaker_weight: configurable scale for the tail residual variance penalty
+  (previously hard-coded to 0.001). Surface this via ForecastConfig and OverfitGuard.
+- min_models_covered already supported.
 
 Assumptions
 -----------
@@ -68,7 +67,10 @@ class AggregatorFactory:
             alpha = float(p.get("alpha", 0.5))
             return BlendFunctional(A=A, B=B, alpha=alpha)
         if n == "RIDGE_STACKING":
-            return RidgeStackingFunctional(alphas=p.get("alphas", [0.1, 1.0, 10.0]))
+            return RidgeStackingFunctional(
+                alphas=p.get("alphas", [0.1, 1.0, 10.0]),
+                non_negative=bool(p.get("non_negative", False)),
+            )
         if n == "RANDOM_TREES_STACKING":
             return RandomTreesStackingFunctional(
                 n_estimators=int(p.get("n_estimators", 200)),
@@ -95,6 +97,8 @@ class OverfitGuard:
     complexity_penalty: scale factor multiplied by complexity score
     min_models_covered: minimum average fraction of models with finite predictions across
                         tail rows (0.0–1.0). Set to 0.0 to disable.
+    tie_breaker_weight: tiny positive weight applied to tail residual variance to
+                        prefer more stable candidates when scores tie.
     """
 
     ratio_tol: float = 0.35
@@ -102,6 +106,7 @@ class OverfitGuard:
     min_tail_months: int = 3
     complexity_penalty: float = 0.02  # 2 pts per unit complexity
     min_models_covered: float = 0.0
+    tie_breaker_weight: float = 0.001
 
 
 def _complexity_of(name: str) -> float:
@@ -238,9 +243,9 @@ class ChampionChallengerSelector:
             penalty = cx * self.guard.complexity_penalty
             # Half-weight the raw gap
             penalized = base_score + penalty + (gap if np.isfinite(gap) else 0.0) * 0.5
-            # Stability tie-breaker: tiny weight on residual variance
+            # Stability tie-breaker: configurable weight on residual variance
             if np.isfinite(tail_resid_var):
-                penalized += 0.001 * tail_resid_var
+                penalized += self.guard.tie_breaker_weight * tail_resid_var
 
             # Coverage constraint (optional)
             if (

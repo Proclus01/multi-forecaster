@@ -1,7 +1,7 @@
 # app/models/src/holt_winters.py
 from __future__ import annotations
 
-from typing import Dict, Tuple, List
+from typing import Dict, Tuple, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -10,6 +10,36 @@ from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
 from ..base import ForecastModel
 from ..registry import register_model
+
+try:  # optional – improves quantile accuracy
+    from scipy.stats import norm  # type: ignore
+except Exception:  # pragma: no cover
+    norm = None  # type: ignore
+
+
+def _z_for_quantile(q: float) -> float:
+    """
+    Return z such that P(Z <= z) = q for Z ~ N(0,1).
+    Falls back to common values when SciPy is unavailable.
+    """
+    if norm is not None:
+        try:
+            return float(norm.ppf(q))
+        except Exception:
+            pass
+    # Fallback table for common quantiles
+    table = {
+        0.90: 1.2815515655,
+        0.95: 1.6448536269,
+        0.975: 1.9599639845,
+        0.99: 2.326347874,
+    }
+    # Snap to nearest known key if very close
+    for k, v in table.items():
+        if abs(q - k) < 1e-6:
+            return v
+    # Reasonable default
+    return 1.6448536269  # ~0.95
 
 
 @register_model(style=("solid", "C3"))
@@ -21,8 +51,9 @@ class HoltWintersModel(ForecastModel):
     ------------
     - Sequential search now uses early stopping when AIC does not improve for a few steps.
     - Parallel branch unchanged.
-
-    Parallelization controlled by config.parallel_jobs (default 1 = sequential).
+    - CI bounds respect global quantiles (config.ci_lower_q / ci_upper_q) using
+      residual std and normal approximation.
+    - Parallelization controlled by config.parallel_jobs (default 1 = sequential).
     """
 
     _param_cache: Dict[Tuple[int, ...], Dict] = {}
@@ -101,12 +132,14 @@ class HoltWintersModel(ForecastModel):
 
         fc = self._res.forecast(steps=periods).clip(lower=0)
         resid_std = float(np.nanstd(self._res.resid))
-        z = 1.645  # ~90% CI
+        # Compute quantile-specific z-values (not necessarily symmetric)
+        low_q = float(getattr(self.config, "ci_lower_q", 0.05))
+        up_q = float(getattr(self.config, "ci_upper_q", 0.95))
+        z_low = abs(_z_for_quantile(low_q))
+        z_up = abs(_z_for_quantile(up_q))
+        lo = np.clip(fc.values - z_low * resid_std, 0, None)
+        hi = np.clip(fc.values + z_up * resid_std, 0, None)
         return pd.DataFrame(
-            {
-                "forecast": fc.values,
-                "ci_lower": np.clip(fc.values - z * resid_std, 0, None),
-                "ci_upper": np.clip(fc.values + z * resid_std, 0, None),
-            },
+            {"forecast": fc.values, "ci_lower": lo, "ci_upper": hi},
             index=idx,
         ).rename_axis("ds")

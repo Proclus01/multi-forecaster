@@ -3,11 +3,14 @@
 Forecasting pipeline with Champion–Challenger selection, storage, evaluation,
 configurable fallback CI band for NP, model caching, reduced logging noise, and text progress bars.
 
-Updates/fixes in this version:
-- Robust NaN handling for missing-month detection and "respect known actuals" via pd.isna/pd.notna.
-- Warm-start support for OnlineInverseErrorWeightsFunctional using previous run state (when available).
-- Optional online update of inverse-error weights using newly available FY actuals before forecasting.
-- Single-line summary log per run with aggregator and annual CI.
+New in this version
+-------------------
+- Excel writer now respects the pipeline's save_dir via ExcelResultsWriter(base_dir=save_dir).
+- Global CI quantiles on ForecastConfig (ci_lower_q/ci_upper_q), used by bootstrap CI.
+- ResidualBootstrapCI options: error_mode and similar_month_pool wired from config.
+- Optional non-negative Ridge stacking via ForecastConfig.ridge_non_negative.
+- Champion–Challenger stability penalty weight (tie_breaker_weight) configurable and
+  passed to OverfitGuard.
 """
 
 from __future__ import annotations
@@ -88,6 +91,7 @@ class ForecastConfig:
     ] = "BLEND"
     blend_ratio: float = 0.5
     ridge_alphas: List[float] = field(default_factory=lambda: [0.1, 1.0, 10.0])
+    ridge_non_negative: bool = False  # New: opt-in non-negative linear stacking
     rf_n_estimators: int = 200
     rf_max_depth: Optional[int] = None
     rf_min_samples_leaf: int = 2
@@ -108,11 +112,16 @@ class ForecastConfig:
     overfit_abs_tol: float = 0.05
     overfit_min_tail_months: int = 3
     complexity_penalty: float = 0.02
+    stability_tie_breaker_weight: float = 0.001  # New: weight on tail residual variance
     top_k_challengers: int = 2
 
-    # CI
+    # CI and bootstrap
     prefer_bootstrap_ci: bool = True
     residual_ci_conditioning: bool = True
+    residual_ci_error_mode: Literal["additive", "multiplicative"] = "additive"
+    residual_ci_similar_month_pool: Literal["none", "quarter"] = "none"
+    ci_lower_q: float = 0.05
+    ci_upper_q: float = 0.95
     mc_simulations: int = 5000
 
     # ARIMA/HW
@@ -129,6 +138,9 @@ class ForecastConfig:
     # NeuralProphet
     np_quantiles: List[float] = field(default_factory=lambda: [0.05, 0.5, 0.95, 0.99])
     np_fallback_ci_pct: float = 0.20  # ±p% band when NP quantiles missing
+
+    # Month-of-year fallback behavior for NaN patches (planned wiring in ModelController)
+    month_fallback_stat: Literal["mean", "median"] = "mean"
 
     # Parallelism (joblib)
     parallel_jobs: int = 1
@@ -151,7 +163,10 @@ def _build_fixed_aggregator(cfg: ForecastConfig) -> AggregationFunctional:
     if name == "INVERSE_ERROR":
         return InverseErrorWeightsFunctional(eps=cfg.weighting_eps)
     if name == "RIDGE_STACKING":
-        return RidgeStackingFunctional(alphas=cfg.ridge_alphas)
+        return RidgeStackingFunctional(
+            alphas=cfg.ridge_alphas,
+            non_negative=cfg.ridge_non_negative,
+        )
     if name == "RANDOM_TREES_STACKING":
         return RandomTreesStackingFunctional(
             n_estimators=cfg.rf_n_estimators,
@@ -225,6 +240,8 @@ class EnsembleForecastOperator(ForecastOperator):
                 abs_tol=self.cfg.overfit_abs_tol,
                 min_tail_months=self.cfg.overfit_min_tail_months,
                 complexity_penalty=self.cfg.complexity_penalty,
+                min_models_covered=0.0,  # preserved default
+                tie_breaker_weight=self.cfg.stability_tie_breaker_weight,
             )
             selector = ChampionChallengerSelector(guard)
             sel = selector.select(
@@ -372,11 +389,15 @@ class EnsembleForecastOperator(ForecastOperator):
                 simulations=self.cfg.mc_simulations,
                 random_state=self.cfg.random_state,
                 condition_by_month=self.cfg.residual_ci_conditioning,
+                error_mode=self.cfg.residual_ci_error_mode,
+                similar_month_pool=self.cfg.residual_ci_similar_month_pool,
             ).compute(
                 index=needed_dates,
                 ensemble_point_forecast=df_fc["Ensemble"],
                 residuals_all=self.residuals_all,
                 residuals_by_month=self.residuals_by_month,
+                lower_q=self.cfg.ci_lower_q,
+                upper_q=self.cfg.ci_upper_q,
             )
             df_lo["Ensemble"] = np.clip(ci["low"].values, 0, None)
             df_hi["Ensemble"] = np.clip(ci["high"].values, 0, None)
@@ -782,7 +803,10 @@ class ForecastPipeline:
                     if c not in ["Ensemble", "High_Midpoint", "Low_Midpoint"]
                 ]
                 annual, annual_l, annual_h = result.annual_summary()
-                ExcelResultsWriter(self.config.forecast_year).write(
+                ExcelResultsWriter(
+                    forecast_year=self.config.forecast_year,
+                    base_dir=save_dir or "forecasts",
+                ).write(
                     sheet_name=state.series_id,
                     header=hdr,
                     df_fc=result.df_fc,
@@ -807,6 +831,11 @@ class ForecastPipeline:
                     "overfit_ratio_tol": self.config.overfit_ratio_tol,
                     "models": self.config.models,
                     "np_fallback_ci_pct": self.config.np_fallback_ci_pct,
+                    "ci_lower_q": self.config.ci_lower_q,
+                    "ci_upper_q": self.config.ci_upper_q,
+                    "residual_ci_error_mode": self.config.residual_ci_error_mode,
+                    "residual_ci_similar_month_pool": self.config.residual_ci_similar_month_pool,
+                    "ridge_non_negative": self.config.ridge_non_negative,
                 },
                 dataset_fingerprint=store.dataset_fingerprint_from_tidy(
                     state.full_df_all

@@ -4,9 +4,15 @@ Writers/exporters for forecast artifacts (Excel workbook).
 
 Enhancements
 ------------
+- base_dir: new parameter to place the workbook under the chosen output root
+  (e.g., save_dir from the pipeline). Defaults to "forecasts" for backward compatibility.
 - Optional 'notes' block appended below the annual summary (e.g., champion/leaderboard).
 - Freeze panes (header row + first column) for better UX.
 - Autosize columns based on content.
+
+Usage
+-----
+ExcelResultsWriter(forecast_year=2025, base_dir="/tmp/out").write(...)
 """
 
 from __future__ import annotations
@@ -23,15 +29,20 @@ from openpyxl.drawing.image import Image as XLImage
 @dataclass
 class ExcelResultsWriter:
     """
-    Writes / appends a worksheet per series into forecasts/<year>_results.xlsx.
+    Writes or appends a worksheet per series into <base_dir>/<year>_results.xlsx.
 
     Parameters
     ----------
     forecast_year : int
         Year used to determine workbook path naming convention.
+    base_dir : str
+        Root directory for the workbook. Defaults to "forecasts" to preserve
+        legacy behavior. The pipeline should pass its save_dir here so all
+        artifacts live under a single root.
     """
 
     forecast_year: int
+    base_dir: str = "forecasts"
 
     def write(
         self,
@@ -71,7 +82,7 @@ class ExcelResultsWriter:
         notes : Optional[str]
             Optional multi-line text block appended for audit details (champion, leaderboard, etc.).
         """
-        wb_path = os.path.join("forecasts", f"{self.forecast_year}_results.xlsx")
+        wb_path = os.path.join(self.base_dir, f"{self.forecast_year}_results.xlsx")
         os.makedirs(os.path.dirname(wb_path), exist_ok=True)
 
         if os.path.exists(wb_path):

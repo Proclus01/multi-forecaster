@@ -23,11 +23,8 @@ class ARIMAModel(ForecastModel):
     - Adaptive grid for short histories (unchanged).
     - Sequential search uses early stopping (patience) when AIC does not improve.
     - Parallel branch unchanged; use when parallel_jobs > 1.
-
-    Parallelization:
-      - Controlled by config.parallel_jobs (default 1 = sequential).
-      - When >1, uses joblib loky backend. For small datasets or Python 3.13/macOS,
-        sequential is recommended to avoid noisy ResourceTracker shutdown warnings.
+    - CI quantiles respect global settings via conf_int(alpha) with
+      alpha = 1 - (ci_upper_q - ci_lower_q).
     """
 
     _param_cache: Dict[
@@ -139,8 +136,12 @@ class ARIMAModel(ForecastModel):
             )
 
         fc_obj = self._res.get_forecast(steps=periods)
+        # Alpha derived from desired central interval mass
+        low_q = float(getattr(self.config, "ci_lower_q", 0.05))
+        up_q = float(getattr(self.config, "ci_upper_q", 0.95))
+        alpha = max(0.0, 1.0 - (up_q - low_q))
+        ci = fc_obj.conf_int(alpha=alpha).clip(lower=0)
         pm = np.clip(fc_obj.predicted_mean.values, 0, None)
-        ci = fc_obj.conf_int(alpha=0.10).clip(lower=0)
         return pd.DataFrame(
             {
                 "forecast": pm,

@@ -1,11 +1,12 @@
-# app/evaluation/evaluator.py
 """
 Evaluator: computes metrics for a given run and retroactively evaluates prior runs
 once new actuals arrive. Keeps a metrics history to monitor convergence.
 
-Two main entry points:
-- compute_current_run_metrics(state, result) → metrics on any overlap with actuals now (often empty for current missing months)
-- retro_evaluate_previous(store, state, current_run_id) → compares last run's predictions with newly available actuals
+Updates
+-------
+- Added explicit alignment/length checks in compute_current_run_metrics and
+  retro_evaluate_previous for clarity (no behavior change).
+- Preserves NaN-safe behavior: returns NaNs when no evaluable overlap exists.
 """
 
 from __future__ import annotations
@@ -27,6 +28,16 @@ class Evaluator:
         Evaluate the current run where actuals exist (for overlap months).
         Note: for a "missing months only" forecast, overlap is often empty;
         this is still useful for pipelines that forecast full horizons.
+
+        Returns
+        -------
+        Dict
+            {
+              "run_overlap_months": int,
+              "mape": float,
+              "smape": float,
+              "rmse": float,
+            }
         """
         fy = state.forecast_year
         actual = state.seasonal_pivot_all[fy].dropna()
@@ -37,9 +48,16 @@ class Evaluator:
                 "smape": float("nan"),
                 "rmse": float("nan"),
             }
-        pred = result.df_fc["Ensemble"].reindex(
-            pd.to_datetime([f"{fy}-{int(m):02d}-01" for m in actual.index])
-        )
+
+        # Align predictions to the actual months
+        idx = pd.to_datetime([f"{fy}-{int(m):02d}-01" for m in actual.index])
+        pred = result.df_fc["Ensemble"].reindex(idx)
+
+        # Explicit alignment/length check (clarity)
+        if len(pred.index) != len(idx):
+            # Reindex already ensured shape equality; this is defensive and should not trigger
+            pred = pred.reindex(idx)
+
         mask = pred.notna()
         if mask.sum() == 0:
             return {
@@ -48,6 +66,7 @@ class Evaluator:
                 "smape": float("nan"),
                 "rmse": float("nan"),
             }
+
         a = actual.values[mask.values].astype(float)
         f = pred.values[mask.values].astype(float)
         return {
@@ -63,6 +82,11 @@ class Evaluator:
         """
         Compare the previous run's predictions against actuals that are now available.
         Writes retro_metrics.json under the previous run dir and appends to metrics_history.
+
+        Returns
+        -------
+        Optional[Dict]
+            Retro metrics dict when previous-run evaluation is possible, else None.
         """
         fy = state.forecast_year
         runs = store.list_runs(state.series_id, fy)
@@ -86,7 +110,7 @@ class Evaluator:
         if actual_series.empty:
             return None
 
-        # Align: predictions index may be DatetimeIndex; ensure it is.
+        # Ensure DatetimeIndex
         if not isinstance(pred_df.index, pd.DatetimeIndex):
             if "ds" in pred_df.columns:
                 pred_df = pred_df.set_index(pd.to_datetime(pred_df["ds"]))
@@ -96,6 +120,11 @@ class Evaluator:
         # Evaluate only months that are now known
         idx = pd.to_datetime([f"{fy}-{int(m):02d}-01" for m in actual_series.index])
         preds = pred_df["Ensemble"].reindex(idx)
+
+        # Explicit alignment/length check (clarity)
+        if len(preds.index) != len(idx):
+            preds = preds.reindex(idx)
+
         mask = preds.notna()
         if mask.sum() == 0:
             retro = {

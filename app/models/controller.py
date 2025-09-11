@@ -1,11 +1,12 @@
-# app/models/controller.py
 """
 ModelController orchestrates model instantiation, OOF building, and aligned predictions.
 
-Adds:
-- oof_df: per-timestamp OOF predictions with columns model_names + "actual" and DatetimeIndex 'ds'
-- Robust NaN patching for per-model predictions via month-of-year fallback (prevents NaN metrics)
-- Optional text progress bar during OOF building and final per-model forecast
+Enhancements
+------------
+- Configurable month-of-year fallback statistic ("mean" or "median") via
+  ForecastConfig.month_fallback_stat. This improves robustness for skewed series.
+- Retains robust NaN patching for per-model predictions and oof_df generation.
+- Optional text progress bar during OOF building and final per-model forecast.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Callable
 
 import numpy as np
 import pandas as pd
@@ -88,16 +89,34 @@ class ModelController:
             self.config.backtest_year = old_backtest_year
 
     # --------- helpers ---------
+    def _get_stat_func(self) -> Callable[[pd.Series], float]:
+        """
+        Returns the aggregator function for month-of-year fallback across training years,
+        based on config.month_fallback_stat ("mean" | "median").
+        """
+        stat = str(getattr(self.config, "month_fallback_stat", "mean")).lower()
+        if stat == "median":
+            return lambda s: float(np.nanmedian(s.values.astype(float)))
+        # default mean
+        return lambda s: float(np.nanmean(s.values.astype(float)))
+
     def _fallback_month_means(
         self, seasonal_pivot: pd.DataFrame, tyears: List[int], m: int
     ) -> float:
         """
-        Mean over training years for month m; fallback to last train year; fallback to 0.0.
+        Aggregated value over training years for month m; fallback to last train year; fallback to 0.0.
+
+        The aggregation function (mean/median) is controlled by config.month_fallback_stat.
         """
         val = np.nan
         try:
             if seasonal_pivot is not None and not seasonal_pivot.empty and tyears:
-                val = float(np.nanmean(seasonal_pivot.loc[m, tyears].values))
+                # Aggregate across the selected training years for month m
+                if m in seasonal_pivot.index:
+                    series = seasonal_pivot.loc[m, tyears]
+                    agg = self._get_stat_func()
+                    val = agg(series)
+                # If aggregator produced non-finite, fall back to last available train year
                 if not np.isfinite(val):
                     val = float(seasonal_pivot.loc[m, tyears[-1]])
         except Exception:
@@ -112,47 +131,53 @@ class ModelController:
         """
         Replace any non-finite predictions with a conservative month-of-year fallback.
         Assumes preds correspond to a contiguous set of future months, starting at +1.
+
+        Note
+        ----
+        This function intentionally leaves NaNs in place for exact month mapping downstream.
+        The per-ds patch (_patch_series_with_moy_fallback) performs the final fill based on ds.month.
         """
         out = preds.astype(float).copy()
         for i in range(len(out)):
             if not np.isfinite(out[i]):
-                month = (
-                    i + 1
-                )  # relative month-of-year is resolved by downstream per-ds month
-                # We will map month via actual ds when patching series; here we keep as placeholder
-                out[i] = (
-                    np.nan
-                )  # leave as NaN; series-level patch handles exact month mapping
+                out[i] = np.nan  # per-ds month mapping will fill later
         return out
 
     def _patch_series_with_moy_fallback(
         self, s: pd.Series, seasonal_pivot: pd.DataFrame, tyears: List[int]
     ) -> pd.Series:
         """
-        Patch a pd.Series indexed by ds with month-of-year means for non-finite entries.
+        Patch a pd.Series indexed by ds with month-of-year aggregated values (mean/median) for non-finite entries.
         """
         if s.empty:
             return s
         s2 = s.astype(float).copy()
-        # Pre-compute month means
-        month_means = None
+        # Pre-compute month aggregated statistics across training years
+        month_stats = None
         if seasonal_pivot is not None and not seasonal_pivot.empty and tyears:
             try:
-                month_means = (
-                    seasonal_pivot.loc[:, tyears].mean(axis=1).astype(float)
+                agg_func = (
+                    np.nanmedian
+                    if str(getattr(self.config, "month_fallback_stat", "mean")).lower()
+                    == "median"
+                    else np.nanmean
+                )
+                month_stats = seasonal_pivot.loc[:, tyears].agg(
+                    agg_func, axis=1
                 )  # index: 1..12
+                month_stats = month_stats.astype(float)
             except Exception:
-                month_means = None
+                month_stats = None
         for ds, val in s2.items():
             if not np.isfinite(val):
                 m = int(pd.to_datetime(ds).month)
                 fill = np.nan
                 if (
-                    month_means is not None
-                    and m in month_means.index
-                    and np.isfinite(month_means.loc[m])
+                    month_stats is not None
+                    and m in month_stats.index
+                    and np.isfinite(month_stats.loc[m])
                 ):
-                    fill = float(month_means.loc[m])
+                    fill = float(month_stats.loc[m])
                 if not np.isfinite(fill) and tyears:
                     # last resort: last train year value for that month
                     try:
@@ -231,7 +256,6 @@ class ModelController:
                     oof_preds[mdl.name].append(preds)
 
                     # Build metrics on month-of-year patched (per-ds patch handled below)
-                    # Here we replace NaNs using the month index i+1 into seasonal_pivot means
                     safe_preds = preds.copy()
                     for i in range(len(safe_preds)):
                         if not np.isfinite(safe_preds[i]):
@@ -392,7 +416,7 @@ class ModelController:
                     los[mdl.name] = s_lo.clip(lower=0)
                     his[mdl.name] = s_hi.clip(lower=0)
                 except Exception:
-                    # Total failure: synthesize from month means to avoid NaN columns
+                    # Total failure: synthesize from month stats to avoid NaN columns
                     filler = self._patch_series_with_moy_fallback(
                         pd.Series(index=needed_dates, dtype=float),
                         seasonal_pivot_for_models,

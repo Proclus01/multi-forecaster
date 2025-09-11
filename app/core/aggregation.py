@@ -1,4 +1,3 @@
-# app/core/aggregation.py
 """
 Aggregation functionals for combining model forecasts into an ensemble.
 
@@ -6,6 +5,8 @@ Adds:
 - coefficients() optional method to inspect learned weights/coefficients for overfit scanning (returns dict or None)
 - Robust inference-time fallbacks in stackers (Ridge/RandomForest): when input rows contain NaNs,
   return a row-wise mean (skipna) instead of calling the estimator, which cannot handle NaNs.
+- New: RidgeStackingFunctional(non_negative=True) implements a non-negative linear stacking
+  using NNLS with ridge-style L2 regularization via augmentation (alpha grid search).
 """
 
 from __future__ import annotations
@@ -14,10 +15,19 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
+import logging
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import RidgeCV
 from sklearn.ensemble import RandomForestRegressor
+
+try:
+    # SciPy is typically available (statsmodels depends on it). Used for NNLS when non_negative=True.
+    from scipy.optimize import nnls  # type: ignore
+except Exception:  # pragma: no cover
+    nnls = None  # type: ignore
+
+logger = logging.getLogger(__name__)
 
 
 class AggregationFunctional(ABC):
@@ -153,13 +163,33 @@ class BlendFunctional(AggregationFunctional):
 
 @dataclass
 class RidgeStackingFunctional(AggregationFunctional):
+    """
+    Linear stacking via ridge regression (default) or non-negative NNLS stacking (optional).
+
+    When non_negative=False:
+        - Uses sklearn.linear_model.RidgeCV with alphas grid and intercept.
+    When non_negative=True:
+        - Solves a non-negative linear regression with L2 regularization by
+          augmenting the design matrix (X; sqrt(alpha)*I) and target (y; 0),
+          and picking the alpha with the lowest training MSE.
+        - Stores an explicit intercept computed from training means:
+              b = y_mean - x_mean @ w
+        - Requires SciPy; if SciPy is unavailable, falls back to RidgeCV.
+    """
+
     alphas: List[float] = None
+    non_negative: bool = False
 
     def __post_init__(self):
         if self.alphas is None:
             self.alphas = [0.1, 1.0, 10.0]
         self._model: Optional[RidgeCV] = None
         self._model_names: Optional[List[str]] = None
+        # For non-negative mode
+        self._w: Optional[np.ndarray] = None
+        self._x_mean: Optional[np.ndarray] = None
+        self._y_mean: Optional[float] = None
+        self._intercept: Optional[float] = None
 
     def fit(
         self,
@@ -171,31 +201,97 @@ class RidgeStackingFunctional(AggregationFunctional):
         del per_model_error
         mask = np.all(np.isfinite(X), axis=1) & np.isfinite(y)
         if np.sum(mask) < 5:
+            # Not enough clean samples
             self._model = None
+            self._w = None
         else:
-            self._model = RidgeCV(alphas=self.alphas, fit_intercept=True)
-            self._model.fit(X[mask], y[mask])
+            Xtr = X[mask]
+            ytr = y[mask]
+            if not self.non_negative or nnls is None:
+                if self.non_negative and nnls is None:
+                    logger.warning(
+                        "non_negative=True requested for RidgeStackingFunctional, but SciPy not available; "
+                        "falling back to standard RidgeCV."
+                    )
+                self._model = RidgeCV(alphas=self.alphas, fit_intercept=True)
+                self._model.fit(Xtr, ytr)
+                # Clear NNLS state
+                self._w = None
+                self._x_mean = None
+                self._y_mean = None
+                self._intercept = None
+            else:
+                # Non-negative ridge via augmented NNLS
+                k = Xtr.shape[1]
+                x_mean = np.mean(Xtr, axis=0)
+                y_mean = float(np.mean(ytr))
+                Xc = Xtr - x_mean  # center columns
+                yc = ytr - y_mean
+
+                best = (np.inf, None, None)  # (mse, w, alpha)
+                I = np.eye(k, dtype=float)
+                for alpha in self.alphas:
+                    # Augment with sqrt(alpha)*I rows to impose L2 penalty
+                    X_aug = np.vstack([Xc, np.sqrt(alpha) * I])
+                    y_aug = np.concatenate([yc, np.zeros(k, dtype=float)])
+                    w, _ = nnls(X_aug, y_aug)
+                    preds = Xc @ w
+                    mse = float(np.mean((yc - preds) ** 2))
+                    if mse < best[0]:
+                        best = (mse, w, alpha)
+
+                w = best[1] if best[1] is not None else np.zeros(k, dtype=float)
+                b = y_mean - float(x_mean @ w)
+
+                self._w = w
+                self._x_mean = x_mean
+                self._y_mean = y_mean
+                self._intercept = b
+                # Clear scikit model state
+                self._model = None
+
         self._model_names = list(model_names)
         return self
 
     def aggregate(self, M: pd.DataFrame) -> pd.Series:
         # Fallback to row-wise mean when the model isn't fitted or NaNs are present in inputs
-        if self._model is None:
-            return M.mean(axis=1, skipna=True)
-        cols = [c for c in self._model_names if c in M.columns]
+        cols = [c for c in (self._model_names or []) if c in M.columns]
         if not cols:
             return pd.Series([np.nan] * len(M), index=M.index, dtype=float)
         X = M[cols].values.astype(float)
         if not np.all(np.isfinite(X)):
             return M[cols].mean(axis=1, skipna=True)
-        preds = self._model.predict(X)
+
+        if self._model is None and self._w is None:
+            # Not fitted: fallback
+            return M.mean(axis=1, skipna=True)
+
+        if self._model is not None:
+            preds = self._model.predict(X)
+            return pd.Series(preds, index=M.index, dtype=float)
+
+        # Non-negative NNLS path
+        assert (
+            self._w is not None
+            and self._x_mean is not None
+            and self._intercept is not None
+        )
+        # Ensure feature alignment: if unexpected column set, fallback to row-wise mean
+        if len(cols) != len(self._w):
+            return M[cols].mean(axis=1, skipna=True)
+        Xc = X - self._x_mean  # center using training means
+        preds = (Xc @ self._w) + self._intercept
         return pd.Series(preds, index=M.index, dtype=float)
 
     def coefficients(self) -> Optional[Dict[str, float]]:
-        if self._model is None or self._model_names is None:
+        if self._model_names is None:
             return None
-        coefs = self._model.coef_.tolist()
-        return dict(zip(self._model_names, coefs))
+        if self._model is not None:
+            coefs = self._model.coef_.tolist()
+            return dict(zip(self._model_names, coefs))
+        if self._w is not None:
+            return dict(zip(self._model_names, self._w.tolist()))
+        return None
 
 
 @dataclass
