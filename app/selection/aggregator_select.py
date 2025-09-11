@@ -2,10 +2,17 @@
 """
 Champion–Challenger selection for aggregation functionals.
 
-Enhancements
-------------
+Enhancements (2025-09-11)
+-------------------------
+- Added explicit disqualification reason when a candidate violates the
+  min_models_covered constraint; recorded as `disqualified_reason` on
+  CandidateScore and considered in ranking.
+- Ranking now sorts by (is_disqualified, flagged_overfit, penalized_score).
+
+Existing features
+-----------------
 - tie_breaker_weight: configurable scale for the tail residual variance penalty
-  (previously hard-coded to 0.001). Surface this via ForecastConfig and OverfitGuard.
+  to prefer more stable candidates when scores tie.
 - min_models_covered already supported.
 
 Assumptions
@@ -20,7 +27,7 @@ Assumptions
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 import numpy as np
 import pandas as pd
 
@@ -143,6 +150,8 @@ class CandidateScore:
     flagged_overfit: bool
     tail_resid_var: float
     avg_model_coverage: float
+    # New: explicit disqualification reason (e.g., coverage) or None
+    disqualified_reason: Optional[str] = None
 
 
 @dataclass
@@ -243,16 +252,20 @@ class ChampionChallengerSelector:
             penalty = cx * self.guard.complexity_penalty
             # Half-weight the raw gap
             penalized = base_score + penalty + (gap if np.isfinite(gap) else 0.0) * 0.5
-            # Stability tie-breaker: configurable weight on residual variance
+            # Stability tie-breaker
             if np.isfinite(tail_resid_var):
                 penalized += self.guard.tie_breaker_weight * tail_resid_var
 
-            # Coverage constraint (optional)
+            # Coverage constraint (optional) with explicit reason
+            disq_reason: Optional[str] = None
             if (
                 self.guard.min_models_covered > 0.0
                 and np.isfinite(avg_cov)
                 and avg_cov < self.guard.min_models_covered
             ):
+                disq_reason = (
+                    f"avg_coverage={avg_cov:.3f} < min_models_covered={self.guard.min_models_covered:.3f}"
+                )
                 penalized = float("inf")
 
             scores.append(
@@ -266,11 +279,15 @@ class ChampionChallengerSelector:
                     flagged_overfit=flagged,
                     tail_resid_var=tail_resid_var,
                     avg_model_coverage=avg_cov,
+                    disqualified_reason=disq_reason,
                 )
             )
 
-        # Rank: primary by penalized score; if all flagged, still pick the best penalized
-        ranked = sorted(scores, key=lambda s: (s.flagged_overfit, s.penalized_score))
+        # Rank: disqualified first, then overfit flag, then penalized score
+        ranked = sorted(
+            scores,
+            key=lambda s: (s.disqualified_reason is not None, s.flagged_overfit, s.penalized_score),
+        )
         champion = ranked[0].spec
         return SelectionResult(champion=champion, leaderboard=ranked)
 

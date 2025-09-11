@@ -1,6 +1,7 @@
 # app/models/src/arima.py
 from __future__ import annotations
 
+import hashlib
 from itertools import product
 from typing import Dict, Tuple, List
 
@@ -13,14 +14,43 @@ from ..base import ForecastModel
 from ..registry import register_model
 
 
+def _series_fingerprint(ts: pd.Series) -> str:
+    """
+    Compute a stable fingerprint for a monthly time series indexed by DatetimeIndex.
+
+    We hash the (index_ns, value) pairs to avoid collisions across series that share
+    the same date range but differ in levels/seasonality.
+
+    Parameters
+    ----------
+    ts : pd.Series
+        Monthly time series with DatetimeIndex and numeric dtype.
+
+    Returns
+    -------
+    str
+        Hex-encoded SHA256 digest.
+    """
+    if ts is None or ts.empty:
+        return "empty"
+    idx_ns = ts.index.view("int64").astype(np.int64)
+    vals = ts.astype(float).to_numpy(dtype=np.float64, copy=False)
+    # Interleave bytes for stability
+    buf = np.column_stack([idx_ns, vals]).tobytes(order="C")
+    return hashlib.sha256(buf).hexdigest()
+
+
 @register_model(style=("dashdot", "C2"))
 class ARIMAModel(ForecastModel):
     """
-    SARIMAX with simple AIC grid search and parameter cache keyed by train_years tuple.
+    SARIMAX with simple AIC grid search and parameter cache keyed by train snapshot.
 
     Enhancements
     ------------
-    - Adaptive grid for short histories (unchanged).
+    - Cache key now includes a series fingerprint (index+values), not just train_years.
+      This prevents cross-series leakage of parameters when two series share the same
+      training years but have different data.
+    - Adaptive grid for short histories.
     - Sequential search uses early stopping (patience) when AIC does not improve.
     - Parallel branch unchanged; use when parallel_jobs > 1.
     - CI quantiles respect global settings via conf_int(alpha) with
@@ -28,8 +58,10 @@ class ARIMAModel(ForecastModel):
     """
 
     _param_cache: Dict[
-        Tuple[int, ...], Tuple[Tuple[int, int, int], Tuple[int, int, int, int]]
+        Tuple[str, Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
+        Tuple[Tuple[int, int, int], Tuple[int, int, int, int]],
     ] = {}
+    # key: (fingerprint, train_years, arima_p, arima_d, arima_q) -> (order, seasonal_order)
 
     def fit(self, full_df, seasonal_pivot=None):
         ts = full_df.set_index("ds")["y"].asfreq("MS")
@@ -65,12 +97,22 @@ class ARIMAModel(ForecastModel):
             (o, s) for o in pdq for s in seasonal_pdq if _is_feasible(o, s, n_obs)
         ]
 
-        cache_key = tuple(sorted(getattr(self.config, "train_years", []) or []))
+        # Build cache key using a fingerprint of the training history
+        tys = tuple(sorted(getattr(self.config, "train_years", []) or []))
+        fp = _series_fingerprint(ts[ts.index.year.isin(tys)] if tys else ts)
+        key = (
+            fp,
+            tys,
+            tuple(p_range),
+            tuple(d_range),
+            tuple(q_range),
+        )
+
         if (
-            cache_key in self.__class__._param_cache
-            and self.__class__._param_cache[cache_key] in tasks
+            key in self.__class__._param_cache
+            and self.__class__._param_cache[key] in tasks
         ):
-            order, seas = self.__class__._param_cache[cache_key]
+            order, seas = self.__class__._param_cache[key]
         else:
 
             def _aic_score(order, seas):
@@ -115,7 +157,7 @@ class ARIMAModel(ForecastModel):
                 else:
                     order, seas = min(valid, key=lambda x: x[2])[:2]
 
-            self.__class__._param_cache[cache_key] = (order, seas)
+            self.__class__._param_cache[key] = (order, seas)
 
         self._res = SARIMAX(
             ts,

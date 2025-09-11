@@ -1,0 +1,791 @@
+<context>
+<conftest.py>
+<![CDATA[
+# tests/conftest.py
+"""
+Global pytest fixtures and helpers.
+
+- Builds a small, deterministic synthetic dataset with clear yearly seasonality.
+- Creates a SeriesState via the LocationDataAdapter.
+- Provides a ForecastConfig tuned for tests (fast models, small grids, no Excel).
+- Uses a temporary output directory for pipeline/store IO.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+from dataclasses import dataclass
+from typing import Dict
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.adapters.location_adapter import (
+    LocationData,
+    LocationDataAdapter,
+    LocationDataAdapterConfig,
+)
+from app.domain import SeriesState
+from app.pipeline import ForecastConfig
+from app.storage.store import ForecastStore
+
+
+# ---------- Synthetic data generation ----------
+
+def _synthetic_year(months=12, base=100.0, amp=25.0, noise=3.0, seed=0) -> Dict[int, float]:
+    rng = np.random.RandomState(seed)
+    out = {}
+    for m in range(1, months + 1):
+        seasonal = base + amp * np.sin(2 * np.pi * (m - 1) / 12.0)
+        y = max(0.0, seasonal + rng.normal(0.0, noise))
+        out[m] = float(round(y, 2))
+    return out
+
+
+def build_location_data(years=(2021, 2022, 2023, 2024, 2025)) -> LocationData:
+    """
+    Build a nested dict in the exact shape expected by LocationDataAdapter.
+    For the forecast year (2025), deliberately leave some months missing (NaN) to simulate the task.
+    """
+    repo: LocationData = {
+        "HQ": {"Actual": {}, "Budget": {}},
+        "EU": {"Actual": {}, "Budget": {}},
+    }
+    seeds = {
+        "HQ": {2021: 1, 2022: 2, 2023: 3, 2024: 4, 2025: 5},
+        "EU": {2021: 7, 2022: 8, 2023: 9, 2024: 10, 2025: 11},
+    }
+    for loc in repo.keys():
+        for y in years:
+            repo[loc]["Actual"][y] = _synthetic_year(seed=seeds[loc][y])
+            # zero-out (i.e., missing) some 2025 months – adapter will convert zeros→NaN for fy
+            if y == 2025:
+                for m in (1, 2, 3, 7, 8):  # "missing" months this year
+                    repo[loc]["Actual"][y][m] = 0.0
+        # optional budgets (not used by tests, but ensure shape correctness)
+        repo[loc]["Budget"][2025] = {m: v * 1.05 for m, v in repo[loc]["Actual"][2024].items()}
+    return repo
+
+
+# ---------- Pytest fixtures ----------
+
+@pytest.fixture(scope="session")
+def forecast_year() -> int:
+    return 2025
+
+
+@pytest.fixture(scope="session")
+def location_data(forecast_year) -> LocationData:
+    return build_location_data(years=(2021, 2022, 2023, 2024, forecast_year))
+
+
+@pytest.fixture(scope="session")
+def adapter_cfg(forecast_year) -> LocationDataAdapterConfig:
+    return LocationDataAdapterConfig(forecast_year=forecast_year, treat_zero_as_missing_in_forecast_year=True)
+
+
+@pytest.fixture(scope="session")
+def series_state_HQ(location_data, adapter_cfg) -> SeriesState:
+    """
+    Canonical SeriesState for HQ built through the Adapter under test.
+    """
+    return LocationDataAdapter(adapter_cfg).adapt(location_data, "HQ")
+
+
+@pytest.fixture(scope="session")
+def series_state_EU(location_data, adapter_cfg) -> SeriesState:
+    return LocationDataAdapter(adapter_cfg).adapt(location_data, "EU")
+
+
+@pytest.fixture(scope="session")
+def fast_config(forecast_year) -> ForecastConfig:
+    """
+    Test-optimized ForecastConfig:
+      - Restrict models/grids
+      - Disable Excel workbook writing to reduce IO surface area
+      - Single job (parallel_jobs=1) to avoid manager overhead on CI
+    """
+    cfg = ForecastConfig(
+        forecast_year=forecast_year,
+        random_state=123,
+        log_level="WARNING",
+        external_log_level="ERROR",
+        configure_logging=False,
+        models=[
+            # Keep models deterministic & fast; Prophet/NP are environment optional
+            "SeasonalNaive",
+            "MonteCarlo",
+            "HoltWinters",
+            "ARIMA",
+        ],
+        aggregator_mode="AUTO_CC",
+        validation_tail_months=4,
+        overfit_ratio_tol=0.50,  # slightly relaxed to avoid flakiness
+        overfit_abs_tol=0.10,
+        # Tight search spaces for speed
+        arima_p=range(0, 2),
+        arima_d=range(0, 2),
+        arima_q=range(0, 2),
+        parallel_jobs=1,
+        mc_simulations=500,      # fast bootstrap for tests
+        write_excel_results=False,
+        show_progress=False,
+    )
+    return cfg
+
+
+@pytest.fixture()
+def tmp_outdir(tmp_path) -> str:
+    """
+    Temporary base output directory for forecast artifacts per test.
+    """
+    d = tmp_path / "forecasts"
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+@pytest.fixture()
+def forecast_store(tmp_outdir) -> ForecastStore:
+    return ForecastStore(base_dir=tmp_outdir)
+
+]]>
+</conftest.py>
+<test_aggregation.py>
+<![CDATA[
+# tests/test_aggregation.py
+"""
+Aggregation functionals: fit/aggregate/coefficients contracts.
+"""
+
+import numpy as np
+import pandas as pd
+
+from app.core.aggregation import (
+    SimpleMeanFunctional,
+    InverseErrorWeightsFunctional,
+    BlendFunctional,
+    RidgeStackingFunctional,
+    RandomTreesStackingFunctional,
+)
+
+
+def _toy_matrices():
+    # 6 samples, 3 models
+    X = np.array(
+        [
+            [100, 110, 120],
+            [90, 95, 100],
+            [150, 140, 160],
+            [130, 135, 129],
+            [80, 85, 90],
+            [200, 195, 205],
+        ],
+        dtype=float,
+    )
+    y = np.array([110, 95, 150, 130, 85, 200], dtype=float)
+    names = ["A", "B", "C"]
+    M = pd.DataFrame(X, columns=names)
+    return X, y, names, M
+
+
+def test_simple_mean_functional():
+    X, y, names, M = _toy_matrices()
+    f = SimpleMeanFunctional().fit(X, y, names)
+    out = f.aggregate(M)
+    assert len(out) == len(M)
+    coefs = f.coefficients()
+    assert coefs is not None and set(coefs.keys()) == set(names)
+    assert all(abs(v - 1.0 / 3.0) < 1e-9 for v in coefs.values())
+
+
+def test_inverse_error_functional_with_weights():
+    X, y, names, M = _toy_matrices()
+    per_err = {"A": 0.2, "B": 0.1, "C": 0.3}
+    f = InverseErrorWeightsFunctional(eps=1e-9).fit(X, y, names, per_err)
+    out = f.aggregate(M)
+    assert len(out) == len(M)
+    w = f.coefficients()
+    assert w is not None and abs(sum(w.values()) - 1.0) < 1e-9
+    # lower error → higher weight
+    assert w["B"] > w["A"] > w["C"] or w["B"] > w["C"] > w["A"]
+
+
+def test_blend_functional_convexity_and_output():
+    X, y, names, M = _toy_matrices()
+    A = SimpleMeanFunctional()
+    B = InverseErrorWeightsFunctional()
+    f = BlendFunctional(A=A, B=B, alpha=0.3).fit(X, y, names, {"A": 0.2, "B": 0.1, "C": 0.3})
+    out = f.aggregate(M)
+    assert len(out) == len(M)
+    coefs = f.coefficients()
+    # coefficients may be None if inner names mismatch; here they exist and are convex combos
+    if coefs:
+        assert abs(sum(coefs.values()) - 1.0) < 1e-6
+
+
+def test_ridge_and_random_trees_stackers_do_not_crash():
+    X, y, names, M = _toy_matrices()
+    rf = RidgeStackingFunctional(alphas=[0.1, 1.0]).fit(X, y, names, None)
+    rfp = rf.aggregate(M)
+    assert len(rfp) == len(M)
+    # Trees fallback to mean if too few samples; here we have enough
+    tr = RandomTreesStackingFunctional(n_estimators=50, random_state=42).fit(X, y, names, None)
+    trp = tr.aggregate(M)
+    assert len(trp) == len(M)
+
+]]>
+</test_aggregation.py>
+<test_bootstrap_ci_floor.py>
+<![CDATA[
+# tests/test_bootstrap_ci_floor.py
+import numpy as np
+import pandas as pd
+from app.core.ci import ResidualBootstrapCI
+
+
+def test_bootstrap_ci_min_band_floor():
+    idx = pd.date_range("2025-01-01", periods=3, freq="MS")
+    point = pd.Series([100.0, 200.0, 300.0], index=idx)
+    resid_all = np.array([1.0, -1.0])  # tiny pool
+    by_month = {m: resid_all for m in range(1, 13)}
+    ci = ResidualBootstrapCI(
+        simulations=500,
+        random_state=0,
+        condition_by_month=True,
+        min_pool=5,
+        min_band_pct=0.05,
+    ).compute(
+        index=idx,
+        ensemble_point_forecast=point,
+        residuals_all=resid_all,
+        residuals_by_month=by_month,
+    )
+    # With min_band_pct=5%, each half-width should be >= 5% of point
+    assert np.all((point - ci["low"]) >= 0.05 * point - 1e-6)
+    assert np.all((ci["high"] - point) >= 0.05 * point - 1e-6)
+
+]]>
+</test_bootstrap_ci_floor.py>
+<test_ci.py>
+<![CDATA[
+# tests/test_ci.py
+"""
+Unit tests for ResidualBootstrapCI.
+"""
+
+import numpy as np
+import pandas as pd
+
+from app.core.ci import ResidualBootstrapCI
+
+
+def test_bootstrap_ci_shapes_and_monotonicity():
+    idx = pd.date_range("2025-01-01", periods=6, freq="MS")
+    point = pd.Series([100, 120, 110, 130, 125, 140], index=idx, dtype=float)
+    # synthetic residual pool (slightly skewed)
+    resid_all = np.array([ -8, -5, -2, 0, 2, 4, 6, 8, 3, -1 ], dtype=float)
+    by_month = {m: resid_all for m in range(1, 13)}
+
+    ci = ResidualBootstrapCI(simulations=2000, random_state=42, condition_by_month=True).compute(
+        index=idx,
+        ensemble_point_forecast=point,
+        residuals_all=resid_all,
+        residuals_by_month=by_month,
+        lower_q=0.05,
+        upper_q=0.95,
+    )
+    assert list(ci.index) == list(idx)
+    assert set(ci.columns) == {"low", "high"}
+    # bounds must respect low <= high
+    assert ((ci["low"] <= ci["high"]).all())
+    # bounds near point forecast (not absurd)
+    assert (abs(ci["low"] - point) < 30).all()
+    assert (abs(ci["high"] - point) < 30).all()
+
+]]>
+</test_ci.py>
+<test_cli_csv_smoke.py>
+<![CDATA[
+# tests/test_cli_csv_smoke.py
+import pandas as pd
+from subprocess import run, PIPE
+
+
+def test_cli_csv_smoke(tmp_path):
+    # Minimal 2-year monthly series
+    idx = pd.date_range("2023-01-01", periods=24, freq="MS")
+    y = [100 + (i % 12) for i in range(len(idx))]
+    df = pd.DataFrame({"ds": idx, "y": y})
+    csv_path = tmp_path / "s.csv"
+    df.to_csv(csv_path, index=False)
+    outdir = tmp_path / "out"
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    # Run CLI with --no-excel to exercise flag parsing
+    proc = run(
+        [
+            "python",
+            "-m",
+            "main",
+            "csv",
+            str(csv_path),
+            "--year",
+            "2025",
+            "--id",
+            "SeriesA",
+            "--save-dir",
+            str(outdir),
+            "--no-excel",
+        ],
+        stdout=PIPE,
+        stderr=PIPE,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+]]>
+</test_cli_csv_smoke.py>
+<test_metrics.py>
+<![CDATA[
+# tests/test_metrics.py
+"""
+Unit tests for metric helpers (SMAPE, MAPE, MASE, RMSE).
+"""
+
+import numpy as np
+
+from app.core.metrics import smape, mape, mase, rmse, choose_weighting_metric
+
+
+def test_smape_basic():
+    a = [100, 200, 300]
+    f = [110, 190, 310]
+    val = smape(a, f)
+    assert 0.0 <= val < 0.1  # small relative symmetric error
+
+
+def test_mape_with_zeros_protected():
+    a = [0.0, 10.0, 0.0, 20.0]
+    f = [0.0, 11.0, 5.0, 18.0]
+    val = mape(a, f)
+    # ignores positions where a==0
+    assert 0.0 <= val < 0.1
+
+
+def test_mase_consistency():
+    actual = np.array([10, 12, 14, 16, 18], dtype=float)
+    naive = np.array([10, 12, 14, 16, 18], dtype=float)  # perfect naive
+    forecast = np.array([10, 13, 13, 16, 19], dtype=float)
+    m = mase(actual, forecast, naive)
+    assert m >= 0.0
+    assert m < 1.0  # better than naive
+
+
+def test_rmse_basic():
+    a = [1.0, 2.0, 3.0]
+    f = [1.0, 2.0, 3.0]
+    assert rmse(a, f) == 0.0
+
+
+def test_choose_weighting_metric_variants():
+    a = [100, 120, 90]
+    f = [110, 110, 95]
+    n = [100, 100, 100]
+    for name in ["SMAPE", "MAPE", "COMPOSITE", "unknown"]:
+        fn = choose_weighting_metric(name, eps=1e-9)
+        val = fn(a, f, n)
+        assert np.isfinite(val)
+        assert val >= 0.0
+
+]]>
+</test_metrics.py>
+<test_missing_months_detection.py>
+<![CDATA[
+# tests/test_missing_months_detection.py
+import pandas as pd
+from app.adapters.location_adapter import LocationDataAdapter, LocationDataAdapterConfig
+from app.pipeline import ForecastPipeline, ForecastConfig
+
+
+def test_needed_dates_detection(location_data, adapter_cfg):
+    state = LocationDataAdapter(adapter_cfg).adapt(location_data, "HQ")
+    cfg = ForecastConfig(
+        forecast_year=state.forecast_year,
+        write_excel_results=False,
+        show_progress=False,
+        configure_logging=False,
+        models=["SeasonalNaive"],
+    )
+    pipe = ForecastPipeline(cfg)
+    op = pipe.operator.fit(state)
+    res = op.forecast(state)
+    fy = state.forecast_year
+    missing = [m for m, v in state.seasonal_pivot_all[fy].items() if pd.isna(v)]
+    assert len(res.df_fc) == len(missing)
+    assert set(int(pd.to_datetime(ds).month) for ds in res.df_fc.index) == set(missing)
+
+]]>
+</test_missing_months_detection.py>
+<test_models_discovery_and_controller.py>
+<![CDATA[
+# tests/test_models_discovery_and_controller.py
+"""
+Model discovery and ModelController/OOF bundle contracts.
+
+Notes
+-----
+- Prophet and NeuralProphet are optional dependencies. We always require the core models
+  (ARIMA, HoltWinters, MonteCarlo, SeasonalNaive).
+- Optional models are asserted only if their wrapper modules import successfully.
+  Importing the wrapper both (a) triggers registration via @register_model and
+  (b) confirms the runtime has the necessary third‑party libs to use the wrapper.
+"""
+
+import importlib
+import numpy as np
+import pandas as pd
+
+from app.models import MODEL_REGISTRY, ModelController
+from app.pipeline import ForecastConfig
+
+
+def _is_importable(module_name: str) -> bool:
+    try:
+        importlib.import_module(module_name)
+        return True
+    except Exception:
+        return False
+
+
+def test_models_discovery_has_expected_models():
+    # Always required core models
+    core_expected = {"ARIMA", "HoltWinters", "MonteCarlo", "SeasonalNaive"}
+
+    # Try to import optional wrapper modules directly:
+    # - This triggers @register_model on success
+    # - If it fails, we treat the model as unavailable (env doesn't support it)
+    prophet_wrapper_available = _is_importable("app.models.src.prophet_model")
+    neuralprophet_wrapper_available = _is_importable(
+        "app.models.src.neuralprophet_model"
+    )
+
+    keys = set(MODEL_REGISTRY.keys())
+
+    # Core models must be present
+    assert core_expected.issubset(keys)
+
+    # Optional models: assert only when their wrappers import successfully
+    if prophet_wrapper_available:
+        assert "Prophet" in keys
+    if neuralprophet_wrapper_available:
+        assert "NeuralProphet" in keys
+
+
+def test_oof_bundle_no_nans_in_oof_df(series_state_HQ):
+    cfg = ForecastConfig(
+        forecast_year=series_state_HQ.forecast_year,
+        models=["SeasonalNaive", "MonteCarlo"],
+        configure_logging=False,
+        show_progress=False,
+        parallel_jobs=1,
+        write_excel_results=False,
+        mc_simulations=500,
+    )
+    mc = ModelController(cfg)
+    bundle = mc.build_oof(series_state_HQ)
+    # oof_df can be empty for short histories; otherwise it should be clean
+    if not bundle.oof_df.empty:
+        assert "actual" in bundle.oof_df.columns
+        # Allow finite numeric values
+        assert np.isfinite(bundle.oof_df.values).all()
+        assert bundle.X.shape[1] == len(mc.model_names)
+        assert bundle.X.shape[0] == bundle.y.shape[0]
+
+]]>
+</test_models_discovery_and_controller.py>
+<test_online_weights.py>
+<![CDATA[
+# tests/test_online_weights.py
+"""
+OnlineInverseErrorWeightsFunctional behavior:
+- Seeds from per_model_error
+- Updates with new actuals/preds
+- Produces convex normalized weights
+"""
+
+import numpy as np
+import pandas as pd
+
+from app.core.online_weights import OnlineInverseErrorWeightsFunctional
+
+
+def test_online_inverse_error_update_and_weights():
+    names = ["A", "B", "C"]
+    # Seed errors: A best, C worst
+    seed_err = {"A": 0.1, "B": 0.2, "C": 0.4}
+    f = OnlineInverseErrorWeightsFunctional(eps=1e-9, decay=0.7)
+    f.fit(X=np.zeros((10, 3)), y=np.zeros(10), model_names=names, per_model_error=seed_err)
+
+    # Initial weights reflect inverse error
+    w0 = f.coefficients()
+    assert w0 is not None and abs(sum(w0.values()) - 1.0) < 1e-9
+    assert w0["A"] > w0["B"] > w0["C"]
+
+    # Provide a batch where B performs best
+    idx = pd.date_range("2025-01-01", periods=4, freq="MS")
+    actuals = pd.Series([100, 110, 90, 120], index=idx, dtype=float)
+    preds = pd.DataFrame(
+        {
+            "A": [98, 112, 95, 118],
+            "B": [100, 110, 90, 120],   # perfect
+            "C": [110, 95, 105, 130],
+        },
+        index=idx,
+        dtype=float,
+    )
+    f.update(actuals=actuals, preds=preds)
+    w1 = f.coefficients()
+    # weights remain normalized and B increases relatively
+    assert w1 is not None and abs(sum(w1.values()) - 1.0) < 1e-9
+    assert w1["B"] > w0["B"]
+
+]]>
+</test_online_weights.py>
+<test_online_weights_warmstart.py>
+<![CDATA[
+# tests/test_online_weights_warmstart.py
+import numpy as np
+from app.core.online_weights import OnlineInverseErrorWeightsFunctional
+
+
+def test_online_inverse_error_warmstart_roundtrip():
+    names = ["A", "B"]
+    f = OnlineInverseErrorWeightsFunctional(decay=0.8).fit(
+        X=np.zeros((5, 2)),
+        y=np.zeros(5),
+        model_names=names,
+        per_model_error={"A": 0.1, "B": 0.2},
+    )
+    state = f.get_state()
+    g = OnlineInverseErrorWeightsFunctional.from_state(state)
+    assert g.coefficients() == f.coefficients()
+
+]]>
+</test_online_weights_warmstart.py>
+<test_pipeline_integration.py>
+<![CDATA[
+# tests/test_pipeline_integration.py
+"""
+End-to-end pipeline test:
+- Builds a SeriesState from the adapter fixture
+- Runs the ForecastPipeline with a fast config
+- Verifies artifacts are written and results are sensible (non-empty, finite, CI bounds)
+"""
+
+import os
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.pipeline import ForecastPipeline
+from app.storage.store import ForecastStore
+
+
+@pytest.mark.parametrize("series_name", ["HQ", "EU"])
+def test_pipeline_run_e2e(series_name, fast_config, location_data, adapter_cfg, tmp_outdir):
+    from app.adapters.location_adapter import LocationDataAdapter
+
+    # In tests we want IO under tmp_outdir
+    pipe = ForecastPipeline(fast_config)
+    state = LocationDataAdapter(adapter_cfg).adapt(location_data, series_name)
+    result = pipe.run(state, save_dir=tmp_outdir)
+
+    # Validate result structure
+    assert isinstance(result.df_fc, pd.DataFrame)
+    assert isinstance(result.df_lo, pd.DataFrame)
+    assert isinstance(result.df_hi, pd.DataFrame)
+
+    # Needed months (NaNs in FY) should be forecasted
+    fy = state.forecast_year
+    missing = [m for m, v in state.seasonal_pivot_all[fy].items() if isinstance(v, float) and np.isnan(v)]
+    assert len(result.df_fc) == len(missing)
+
+    # Ensemble column present and finite (CI generated)
+    assert "Ensemble" in result.df_fc.columns
+    assert result.df_fc["Ensemble"].notna().all()
+    assert result.df_lo["Ensemble"].notna().all()
+    assert result.df_hi["Ensemble"].notna().all()
+    assert (result.df_lo["Ensemble"] <= result.df_hi["Ensemble"]).all()
+
+    # Artifacts exist: plot + csv under the newly-created run dir
+    store = ForecastStore(base_dir=tmp_outdir)
+    latest = store.get_latest(series_name, fy)
+    assert latest is not None
+    rdir = store.run_dir(series_name, fy, latest)
+    assert (rdir / "forecast_plot.png").exists()
+    assert (rdir / "forecast.csv").exists()
+    # predictions saved
+    assert (rdir / "predictions.parquet").exists() or (rdir / "predictions.csv").exists()
+    # meta and state present
+    assert (rdir / "meta.json").exists()
+    assert (rdir / "state.pkl").exists()
+
+]]>
+</test_pipeline_integration.py>
+<test_selection_cc.py>
+<![CDATA[
+# tests/test_selection_cc.py
+"""
+Champion–Challenger selection signals:
+- Uses OOF bundle to compute tail vs OOF SMAPE
+- Applies complexity penalty and selects a consistent champion
+"""
+
+import numpy as np
+import pandas as pd
+
+from app.selection.aggregator_select import (
+    AggregatorSpec,
+    AggregatorFactory,
+    ChampionChallengerSelector,
+    OverfitGuard,
+)
+
+
+def test_champion_challenger_simple_flow():
+    # Toy OOF: three models, 12 samples
+    rng = np.random.RandomState(7)
+    y = rng.uniform(80, 120, size=12)
+    X = np.vstack([
+        y + rng.normal(0, 3, size=12),  # M1: best
+        y + rng.normal(0, 6, size=12),  # M2: okay
+        y + rng.normal(0, 10, size=12), # M3: worst
+    ]).T
+    model_names = ["M1", "M2", "M3"]
+    per_model_error = {"M1": 0.10, "M2": 0.15, "M3": 0.25}
+
+    # Construct oof_df and tail_df (last 4 rows)
+    idx = pd.date_range("2020-01-01", periods=12, freq="MS")
+    oof_df = pd.DataFrame(X, columns=model_names, index=idx)
+    oof_df["actual"] = y
+    tail_df = oof_df.iloc[-4:]
+
+    specs = [
+        AggregatorSpec(name="SIMPLE_MEAN", params={}),
+        AggregatorSpec(name="INVERSE_ERROR", params={"eps": 1e-9}),
+        AggregatorSpec(name="RIDGE_STACKING", params={"alphas": [0.1, 1.0]}),
+        AggregatorSpec(name="RANDOM_TREES_STACKING", params={"n_estimators": 50}),
+        AggregatorSpec(name="BLEND", params={"alpha": 0.5, "eps": 1e-9}),
+        AggregatorSpec(name="ONLINE_INVERSE_ERROR", params={"eps": 1e-9, "decay": 0.8}),
+    ]
+    selector = ChampionChallengerSelector(
+        OverfitGuard(ratio_tol=0.5, abs_tol=0.2, min_tail_months=3, complexity_penalty=0.01)
+    )
+    sel = selector.select(
+        specs=specs,
+        X=X,
+        y=y,
+        model_names=model_names,
+        per_model_error=per_model_error,
+        oof_df=oof_df,
+        tail_df=tail_df,
+    )
+    assert sel.champion.name in {s.name for s in specs}
+    assert len(sel.leaderboard) == len(specs)
+    # ensure factory creates the champion functional without error
+    func = AggregatorFactory.create(sel.champion)
+    assert func.get_name() != ""
+
+]]>
+</test_selection_cc.py>
+<test_store_and_evaluator.py>
+<![CDATA[
+# tests/test_store_and_evaluator.py
+"""
+Storage and Evaluator behaviors.
+"""
+
+import numpy as np
+import pandas as pd
+
+from app.evaluation.evaluator import Evaluator
+from app.storage.store import ForecastStore
+
+
+def test_forecast_store_roundtrip(tmp_outdir):
+    store = ForecastStore(base_dir=tmp_outdir)
+    series_id = "HQ"
+    year = 2025
+    run_id = "20250101_000000_abcd1234"
+
+    meta = store.build_meta(
+        series_id=series_id,
+        year=year,
+        as_of="2025-01-01T00:00:00Z",
+        config={"models": ["X", "Y"]},
+        dataset_fingerprint="deadbeef",
+        training_years=[2021, 2022, 2023, 2024],
+        model_names=["X", "Y"],
+    )
+    idx = pd.date_range("2025-01-01", periods=3, freq="MS", name="ds")
+    preds = pd.DataFrame(
+        {"Ensemble": [100.0, 110.0, 120.0], "X": [99, 111, 119], "Y": [101, 109, 121], "Low": [95, 100, 110], "High": [105, 120, 130]},
+        index=idx,
+    )
+    state_obj = {"functional_name": "SimpleMean", "residuals_all": np.array([1.0, -1.0])}
+
+    path = store.save_run(
+        series_id=series_id,
+        year=year,
+        run_id=run_id,
+        meta=meta,
+        predictions=preds,
+        state_obj=state_obj,
+        oof_summary={"avg_smape": {"X": 0.1, "Y": 0.2}},
+    )
+    assert path.exists()
+    rid = store.get_latest(series_id, year)
+    assert rid == run_id
+
+    loaded_preds = store.load_predictions(series_id, year, run_id)
+    assert loaded_preds is not None and not loaded_preds.empty
+
+    loaded_state = store.load_state(series_id, year, run_id)
+    assert isinstance(loaded_state, dict)
+    assert loaded_state["functional_name"] == "SimpleMean"
+
+    # retro metrics history append works (csv/parquet handled internally)
+    store.save_retro_metrics(series_id, year, run_id, {"months_evaluated": 0, "mape": 0.0, "smape": 0.0, "rmse": 0.0, "run_id_evaluated": run_id})
+    assert store.metrics_history_path(series_id, year).exists() or store.metrics_history_path(series_id, year).with_suffix(".csv").exists()
+
+
+def test_evaluator_overlap_metrics(series_state_HQ):
+    # Create a dummy forecast result with some overlap against actuals in FY
+    from app.domain import ForecastResult
+
+    fy = series_state_HQ.forecast_year
+    # pick 3 months from FY with actuals (adapter left nonmissing for some months)
+    actuals = series_state_HQ.seasonal_pivot_all[fy].dropna()
+    if len(actuals) < 3:
+        # if the fixture yields fewer, relax — test still validates structure
+        return
+
+    idx = actuals.index[:3]
+    dsi = pd.to_datetime([f"{fy}-{int(m):02d}-01" for m in idx])
+
+    df_fc = pd.DataFrame({"Ensemble": actuals.loc[idx].to_numpy(), "High_Midpoint": actuals.loc[idx].to_numpy(), "Low_Midpoint": actuals.loc[idx].to_numpy()}, index=dsi)
+    df_lo = pd.DataFrame({"Ensemble": actuals.loc[idx].to_numpy()}, index=dsi)
+    df_hi = pd.DataFrame({"Ensemble": actuals.loc[idx].to_numpy()}, index=dsi)
+
+    res = ForecastResult(df_fc=df_fc, df_lo=df_lo, df_hi=df_hi)
+    ev = Evaluator().compute_current_run_metrics(series_state_HQ, res)
+    assert ev["run_overlap_months"] == len(idx)
+    # zero error since we used actuals as predictions
+    assert ev["mape"] == 0.0 and ev["smape"] == 0.0 and ev["rmse"] == 0.0
+
+]]>
+</test_store_and_evaluator.py>
+</context>

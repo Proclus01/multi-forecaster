@@ -10,9 +10,15 @@ Enhancements
 - Freeze panes (header row + first column) for better UX.
 - Autosize columns based on content.
 
-Usage
------
-ExcelResultsWriter(forecast_year=2025, base_dir="/tmp/out").write(...)
+Notes (2025-09-11)
+------------------
+- This writer is agnostic to "full-year" vs "missing-only" content. The pipeline
+  selects which DataFrames to pass (full-year or missing-only). The writer simply
+  renders what it receives.
+- The 'notes' field may contain multiple lines; each is appended as a separate row.
+- Values are coerced to float for numeric fields; downstream Excel may display
+  'nan' strings for missing values. If you prefer blanks, customize here by
+  replacing float(np.nan) with "" for presentation-only changes.
 """
 
 from __future__ import annotations

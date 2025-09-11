@@ -1,6 +1,7 @@
 # app/models/src/holt_winters.py
 from __future__ import annotations
 
+import hashlib
 from typing import Dict, Tuple, List, Optional
 
 import numpy as np
@@ -42,21 +43,42 @@ def _z_for_quantile(q: float) -> float:
     return 1.6448536269  # ~0.95
 
 
+def _series_fingerprint(ts: pd.Series) -> str:
+    """
+    Compute a stable fingerprint for a monthly series (index+values) to prevent
+    cross-series cache leakage.
+    """
+    if ts is None or ts.empty:
+        return "empty"
+    idx_ns = ts.index.view("int64").astype(np.int64)
+    vals = ts.astype(float).to_numpy(dtype=np.float64, copy=False)
+    buf = np.column_stack([idx_ns, vals]).tobytes(order="C")
+    return hashlib.sha256(buf).hexdigest()
+
+
 @register_model(style=("solid", "C3"))
 class HoltWintersModel(ForecastModel):
     """
-    Holt-Winters with AIC selection across (trend, seasonal) combos; cached by train_years tuple.
+    Holt-Winters with AIC selection across (trend, seasonal) combos; cached by training snapshot.
 
     Enhancements
     ------------
-    - Sequential search now uses early stopping when AIC does not improve for a few steps.
+    - Parameter cache key now includes a series fingerprint alongside train_years,
+      preventing reuse of parameters across distinct series that share the same
+      calendar span.
+    - Sequential search uses early stopping when AIC does not improve for a few steps.
     - Parallel branch unchanged.
     - CI bounds respect global quantiles (config.ci_lower_q / ci_upper_q) using
       residual std and normal approximation.
-    - Parallelization controlled by config.parallel_jobs (default 1 = sequential).
     """
 
-    _param_cache: Dict[Tuple[int, ...], Dict] = {}
+    _param_cache: Dict[
+        Tuple[
+            str, Tuple[int, ...], Tuple[Optional[str], ...], Tuple[Optional[str], ...]
+        ],
+        Dict,
+    ] = {}
+    # key: (fingerprint, train_years, trend_options, seasonal_options) -> best_kws
 
     def fit(self, full_df, seasonal_pivot=None):
         ts = full_df.set_index("ds")["y"].asfreq("MS")
@@ -79,9 +101,13 @@ class HoltWintersModel(ForecastModel):
                 kws["seasonal_periods"] = 12
             return kws
 
-        cache_key = tuple(sorted(getattr(self.config, "train_years", []) or []))
-        if cache_key in self.__class__._param_cache:
-            best_kws = self.__class__._param_cache[cache_key]
+        # Cache key includes training snapshot
+        tys = tuple(sorted(getattr(self.config, "train_years", []) or []))
+        fp = _series_fingerprint(ts[ts.index.year.isin(tys)] if tys else ts)
+        key = (fp, tys, tuple(opt_trends), tuple(opt_seasonals))
+
+        if key in self.__class__._param_cache:
+            best_kws = self.__class__._param_cache[key]
         else:
 
             def _aic_hw_score(trend, seasonal):
@@ -116,7 +142,7 @@ class HoltWintersModel(ForecastModel):
                 best_kws = (
                     min(valid, key=lambda x: x[0])[1] if valid else {"trend": None}
                 )
-            self.__class__._param_cache[cache_key] = best_kws
+            self.__class__._param_cache[key] = best_kws
 
         self._res = ExponentialSmoothing(ts, **best_kws).fit(optimized=True)
 

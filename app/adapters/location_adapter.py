@@ -2,12 +2,19 @@
 """
 Adapter that converts a hierarchical location_data structure (data.py) into a canonical SeriesState.
 
+Updates (2025-09-11)
+--------------------
+- Default forecast_year now uses the current UTC year to avoid aging defaults.
+- Documentation clarified. Behavior remains backward-compatible; tests typically
+  pass an explicit forecast_year via fixtures.
+
 This isolates any business-specific naming and rules from the open-source core.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Dict
 
 import numpy as np
@@ -23,7 +30,19 @@ LocationData = Dict[
 
 @dataclass
 class LocationDataAdapterConfig:
-    forecast_year: int = 2025
+    """
+    Configuration for LocationDataAdapter.
+
+    Parameters
+    ----------
+    forecast_year : int
+        Target forecast year; defaults to the current UTC year for freshness.
+    treat_zero_as_missing_in_forecast_year : bool
+        For the forecast year only, treat zeros as missing (NaN). This is useful
+        when upstream systems encode "missing" as 0.0, while historical years
+        contain valid zeros infrequently or never.
+    """
+    forecast_year: int = datetime.utcnow().year
     treat_zero_as_missing_in_forecast_year: bool = True
 
 

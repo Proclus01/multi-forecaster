@@ -21,17 +21,27 @@ Notes:
 Fixes
 -----
 - Added `coefficients()` to expose current weights for inspection/tests.
+
+Observability (2025-09-11)
+--------------------------
+- Added debug logging when:
+  * a model column is missing in `preds` (skipped update for that model),
+  * no valid samples in a batch for a model (skipped update),
+  * after update, current weights are logged at DEBUG level.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Dict, List, Optional
+import logging
 
 import numpy as np
 import pandas as pd
 
 from .aggregation import AggregationFunctional
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -157,11 +167,19 @@ class OnlineInverseErrorWeightsFunctional(AggregationFunctional):
 
         for j, name in enumerate(self._model_names):
             if name not in preds.columns:
+                logger.debug(
+                    "ONLINE_INVERSE_ERROR.update: model column '%s' missing in preds; skipping.",
+                    name,
+                )
                 continue
 
             yhat = preds[name].values.astype(float)
             mask = np.isfinite(denom) & np.isfinite(yhat) & (denom > self.eps)
             if not np.any(mask):
+                logger.debug(
+                    "ONLINE_INVERSE_ERROR.update: no valid samples for model '%s'; skipping.",
+                    name,
+                )
                 continue
 
             # Correct APE: |y - yhat| / |y|
@@ -175,6 +193,14 @@ class OnlineInverseErrorWeightsFunctional(AggregationFunctional):
         # Recompute weights from updated errors
         inv = 1.0 / (self._errors + self.eps)
         self._weights = inv / inv.sum()
+        logger.debug(
+            "ONLINE_INVERSE_ERROR.update: updated weights=%s",
+            (
+                dict(zip(self._model_names, self._weights.tolist()))
+                if self._model_names is not None
+                else {}
+            ),
+        )
 
     # ---------- Optional state IO (pickleable) ----------
 

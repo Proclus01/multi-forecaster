@@ -10,6 +10,13 @@ Enhancements
   effective sample size when conditioning by month (supports "none" or "quarter").
 - Optional minimum CI half-width when residual pools are tiny (to avoid
   unrealistically narrow bands).
+
+Fix (2025-09-11)
+----------------
+- Alignment consistency: we now reindex the point forecast series to the requested
+  CI index upfront and refer to that reindexed series consistently both in the
+  simulation loop and the post-processing pass (min-band floor). This removes
+  any potential mismatch between position- and label-based indexing.
 """
 
 from __future__ import annotations
@@ -43,10 +50,6 @@ class ResidualBootstrapCI:
         How to apply sampled residuals to the point forecast:
           - "additive": y_draw = point + residual
           - "multiplicative": y_draw = point * (1 + residual/|point|)  [relative shock]
-        Note
-        ----
-        Residuals are typically additive from OOF. The "multiplicative" mode normalizes
-        residuals by the current point level as an approximation to ratio sampling.
     similar_month_pool : Literal["none","quarter"]
         When condition_by_month=True and the per-month pool is small or sparse, pool
         residuals from similar months:
@@ -80,6 +83,14 @@ class ResidualBootstrapCI:
         draws: list[np.ndarray] = []
         eps = 1e-9
 
+        # Ensure point forecast is aligned to requested index for consistent loc/iloc usage
+        point_series = pd.Series(dtype=float)
+        if isinstance(ensemble_point_forecast, pd.Series):
+            point_series = ensemble_point_forecast.reindex(index).astype(float)
+        else:
+            # Defensive: construct empty series if unexpected type
+            point_series = pd.Series(index=index, dtype=float)
+
         def _finite(arr: Iterable[float]) -> np.ndarray:
             a = np.array(list(arr), dtype=float).ravel()
             return a[np.isfinite(a)]
@@ -93,10 +104,8 @@ class ResidualBootstrapCI:
 
             # Build the sampling pool
             if self.condition_by_month and residuals_by_month:
-                # Base pool for the same calendar month
                 base = _finite(residuals_by_month.get(m, np.array([])))
                 pool = base
-                # Optionally pool across similar months (e.g., quarter)
                 if self.similar_month_pool == "quarter":
                     months = _quarter_months(m)
                     parts = [residuals_by_month.get(mm, np.array([])) for mm in months]
@@ -115,7 +124,7 @@ class ResidualBootstrapCI:
 
             # Bootstrap draws
             resampled = rng.choice(pool, size=self.simulations, replace=True)
-            point = float(ensemble_point_forecast.loc[ds])
+            point = float(point_series.loc[ds])
 
             if self.error_mode == "additive":
                 y_draws = resampled + point
@@ -152,10 +161,8 @@ class ResidualBootstrapCI:
                 else:
                     pool = residuals_all
                 eff_n = 0 if pool is None else int(np.count_nonzero(np.isfinite(pool)))
-                if eff_n < self.min_pool and np.isfinite(
-                    ensemble_point_forecast.iloc[i]
-                ):
-                    mid = float(ensemble_point_forecast.iloc[i])
+                if eff_n < self.min_pool and np.isfinite(point_series.iloc[i]):
+                    mid = float(point_series.iloc[i])
                     half = max(
                         (adjusted_hi[i] - adjusted_lo[i]) / 2.0,
                         self.min_band_pct * abs(mid),

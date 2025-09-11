@@ -9,15 +9,11 @@ Features
   a `register_cli(subparsers)` function, its subcommands are auto-registered.
 - Backwards compatibility: if no subcommand is provided, defaults to CSV mode.
 
-Examples
---------
-Core CSV:
-    python -m main csv path/to/series.csv --year 2025 --id MySeries
-
-Notes
------
-- The open-source "core" remains business-agnostic.
-- Extensions can live in a separate package/repo and register via entry points or source discovery.
+Enhancements (2025-09-11)
+-------------------------
+- New flag --full-year-output to write 12 months (actuals + forecasts) to CSV/plot/Excel.
+- After a run completes, print a concise run summary including the aggregation functional
+  and champion (when AUTO_CC is used).
 """
 
 from __future__ import annotations
@@ -86,6 +82,11 @@ def _register_csv_subcommand(subparsers: argparse._SubParsersAction) -> None:
     csvp.add_argument(
         "--no-excel", action="store_true", help="Disable Excel workbook output."
     )
+    csvp.add_argument(
+        "--full-year-output",
+        action="store_true",
+        help="Write 12 months (actuals where known + forecasts for missing) to CSV/plot/Excel.",
+    )
     csvp.set_defaults(handler=_handle_csv)
 
 
@@ -141,13 +142,29 @@ def _handle_csv(args: argparse.Namespace) -> int:
         cfg.aggregator = str(args.aggregator)
     if args.models:
         cfg.models = list(args.models)
-    # Correctly use the argparse attribute name for the --no-excel flag
     if args.no_excel:
         cfg.write_excel_results = False
+    if args.full_year_output:
+        cfg.write_full_year_output = True
 
     save_dir: Optional[str] = args.save_dir if args.save_dir != "" else None
     pipeline = ForecastPipeline(cfg)
-    pipeline.run(state, save_dir=save_dir)
+    result = pipeline.run(state, save_dir=save_dir)
+
+    # Concise run summary for CLI users
+    func_name = pipeline.operator.functional.get_name()
+    champ = pipeline.operator.champion_spec
+    if champ:
+        print(
+            f"[Summary] Aggregation={func_name} | Champion={champ.get('name')} params={champ.get('params')}"
+        )
+    else:
+        print(f"[Summary] Aggregation={func_name}")
+
+    # Display annual summary
+    annual, annual_l, annual_h = result.annual_summary()
+    print(f"[Annual] {fy}: ${annual:.2f} (CI: ${annual_l:.2f} – ${annual_h:.2f})")
+
     return 0
 
 

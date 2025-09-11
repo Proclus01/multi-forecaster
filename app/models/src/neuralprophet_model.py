@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import warnings
 from contextlib import contextmanager
@@ -100,6 +101,31 @@ def _scan_for_forecast_columns(
     return yhat, lo, hi
 
 
+def _series_fingerprint(df: pd.DataFrame) -> str:
+    """
+    Compute a stable fingerprint for training history (index+values) to prevent
+    model cache leakage across different series that share the same time span.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Must contain at least columns ['ds','y'] with ds monthly start.
+
+    Returns
+    -------
+    str
+        Hex-encoded SHA256 digest; "empty" for degenerate inputs.
+    """
+    if df is None or df.empty:
+        return "empty"
+    df2 = df.copy()
+    df2["ds"] = pd.to_datetime(df2["ds"]).astype("datetime64[ns]")
+    idx_ns = df2["ds"].view("int64").to_numpy(dtype=np.int64, copy=False)
+    vals = df2["y"].astype(float).to_numpy(dtype=np.float64, copy=False)
+    buf = np.column_stack([idx_ns, vals]).tobytes(order="C")
+    return hashlib.sha256(buf).hexdigest()
+
+
 @register_model(style=("dotted", "C0"))
 class NeuralProphetModel(ForecastModel):
     """
@@ -110,9 +136,15 @@ class NeuralProphetModel(ForecastModel):
       - Model caching keyed by training snapshot to avoid repeated refits in CV/final fit
       - Global CI quantiles respected when quantile columns are available or when
         creating the model (we ensure lower/upper quantiles are requested).
+
+    Cache Safety Update (2025-09-11)
+    --------------------------------
+    _model_cache is now keyed by a series fingerprint (ds+values) in addition to the
+    prior tuple, preventing cross-series leakage when two different series share the
+    same date span and lengths.
     """
 
-    # cache: key=(train_years tuple, start_ns, end_ns, n_rows) → (model, last_date_ns)
+    # cache: key=(fingerprint, ("NP",), train_years tuple, start_ns, end_ns, n_rows) → (model, last_date_ns)
     _model_cache: Dict[Tuple, Tuple[object, int]] = {}
 
     def __init__(self, name: str, config):
@@ -158,7 +190,9 @@ class NeuralProphetModel(ForecastModel):
 
         # cache key
         tys = tuple(getattr(self.config, "train_years", []) or [])
+        fp = _series_fingerprint(hist[["ds", "y"]])
         key = (
+            fp,
             "NP",
             tys,
             int(hist["ds"].iloc[0].value),
@@ -269,8 +303,6 @@ class NeuralProphetModel(ForecastModel):
             yhat_arr[bad] = fb[bad]
 
         # Robust CI fallback:
-        # - Prefer MAD-based symmetric band if quantiles missing (more robust than mean spread)
-        # - Otherwise fall back to ±pct of point forecast.
         pct = float(
             getattr(
                 self.config,
@@ -284,9 +316,7 @@ class NeuralProphetModel(ForecastModel):
                 med = float(np.median(finite_y))
                 mad = float(np.median(np.abs(finite_y - med)))
                 mad_std = 1.4826 * mad
-                # For non-symmetric requests we still use symmetric MAD-based band
-                z_low = z_up = 1.645  # ~90% interval default
-                # If configured quantiles are common (e.g., 0.05/0.95), adjust z approx
+                z_low = z_up = 1.645  # ~90%
                 if abs(low_q - 0.05) < 1e-6 and abs(up_q - 0.95) < 1e-6:
                     z_low = z_up = 1.645
                 lo_fb = np.clip(yhat_arr - z_low * mad_std, 0, None)

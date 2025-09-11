@@ -11,6 +11,20 @@ New in this version
 - Optional non-negative Ridge stacking via ForecastConfig.ridge_non_negative.
 - Champion–Challenger stability penalty weight (tie_breaker_weight) configurable and
   passed to OverfitGuard.
+
+Updates (2025-09-11)
+--------------------
+- Full-year roll-up:
+  * EnsembleForecastOperator.forecast now constructs 12-month full-year frames that
+    combine actuals (where known) with forecasts for missing months. It computes
+    annual_total/low/high on ForecastResult.
+  * ForecastPipeline can output full-year CSV/plot/Excel when
+    ForecastConfig.write_full_year_output=True (default False for backward compatibility).
+- Notes in Excel:
+  * Pipeline passes a human-readable notes block (aggregation mode, selected functional,
+    champion, and leaderboard top-K) to ExcelResultsWriter.write(..., notes=...).
+- Defaults aging:
+  * ForecastConfig.forecast_year now defaults to the current UTC year via default_factory.
 """
 
 from __future__ import annotations
@@ -58,7 +72,7 @@ class ForecastConfig:
     """
 
     # Runtime
-    forecast_year: int = 2025
+    forecast_year: int = field(default_factory=lambda: datetime.utcnow().year)
     random_state: int = 42
     log_level: str = "INFO"
     external_log_level: str = "WARNING"  # quiet 3rd-party libs
@@ -151,6 +165,8 @@ class ForecastConfig:
 
     # Output
     write_excel_results: bool = True
+    # New: write full-year (12 months) rows into artifacts (CSV/plot/Excel)
+    write_full_year_output: bool = False
 
 
 def _build_fixed_aggregator(cfg: ForecastConfig) -> AggregationFunctional:
@@ -267,6 +283,8 @@ class EnsembleForecastOperator(ForecastOperator):
                     "complexity": s.complexity,
                     "penalized_score": s.penalized_score,
                     "flagged_overfit": s.flagged_overfit,
+                    "tail_resid_var": s.tail_resid_var,
+                    "avg_model_coverage": s.avg_model_coverage,
                 }
                 for s in sel.leaderboard
             ]
@@ -335,7 +353,8 @@ class EnsembleForecastOperator(ForecastOperator):
 
     def forecast(self, B: SeriesState) -> ForecastResult:
         """
-        Produce per-month forecasts for the missing months of the forecast year.
+        Produce per-month forecasts for the missing months of the forecast year,
+        and construct full-year (12-month) frames with actuals + forecasts.
         """
         fy = B.forecast_year
         missing_months = [
@@ -358,7 +377,22 @@ class EnsembleForecastOperator(ForecastOperator):
             df_hi = df_fc.copy()
             df_fc["High_Midpoint"] = df_fc["Ensemble"]
             df_fc["Low_Midpoint"] = df_fc["Ensemble"]
-            return ForecastResult(df_fc=df_fc, df_lo=df_lo, df_hi=df_hi)
+            # Build full-year frames (all actuals)
+            full_year_df = df_fc.copy()
+            full_year_lo = df_lo.copy()
+            full_year_hi = df_hi.copy()
+            annual = float(np.nansum(full_year_df["Ensemble"].values))
+            return ForecastResult(
+                df_fc=df_fc,
+                df_lo=df_lo,
+                df_hi=df_hi,
+                full_year_df=full_year_df,
+                full_year_lo=full_year_lo,
+                full_year_hi=full_year_hi,
+                annual_total=annual,
+                annual_low=annual,
+                annual_high=annual,
+            )
 
         # Determine forecast horizon relative to last observed date
         last = B.last_observed_date
@@ -419,7 +453,88 @@ class EnsembleForecastOperator(ForecastOperator):
         # Midpoint helpers (for consumer UIs)
         df_fc["High_Midpoint"] = (df_fc["Ensemble"] + df_hi["Ensemble"]) / 2.0
         df_fc["Low_Midpoint"] = (df_fc["Ensemble"] + df_lo["Ensemble"]) / 2.0
-        return ForecastResult(df_fc=df_fc, df_lo=df_lo, df_hi=df_hi)
+
+        # -------- Full-year roll-up (12 months) --------
+        fy_index = pd.DatetimeIndex(
+            [pd.to_datetime(f"{fy}-{m:02d}-01") for m in range(1, 13)], name="ds"
+        )
+        full_year_df = pd.DataFrame(index=fy_index)
+        # Start with Ensemble column
+        ens = []
+        hi_mid = []
+        lo_mid = []
+        # Per-model columns (mirror df_fc)
+        model_cols = [
+            c for c in df_fc.columns if c not in ["Ensemble", "High_Midpoint", "Low_Midpoint"]
+        ]
+        for ds in fy_index:
+            m = int(ds.month)
+            actual = B.seasonal_pivot_all.at[m, fy]
+            if pd.notna(actual):
+                # Known actual
+                ens_val = float(actual)
+                hi_mid_val = ens_val
+                lo_mid_val = ens_val
+                # Per-model: fill with actual for interpretability
+                model_vals = {c: ens_val for c in model_cols}
+            else:
+                # Missing month, use forecast
+                if ds in df_fc.index:
+                    row = df_fc.loc[ds]
+                    ens_val = float(row["Ensemble"])
+                    hi_mid_val = float(row["High_Midpoint"])
+                    lo_mid_val = float(row["Low_Midpoint"])
+                    model_vals = {c: float(row[c]) for c in model_cols}
+                else:
+                    # Should not happen, but be defensive
+                    ens_val = float("nan")
+                    hi_mid_val = float("nan")
+                    lo_mid_val = float("nan")
+                    model_vals = {c: float("nan") for c in model_cols}
+            ens.append(ens_val)
+            hi_mid.append(hi_mid_val)
+            lo_mid.append(lo_mid_val)
+            for c, v in model_vals.items():
+                full_year_df.loc[ds, c] = v
+        full_year_df["Ensemble"] = ens
+        full_year_df["High_Midpoint"] = hi_mid
+        full_year_df["Low_Midpoint"] = lo_mid
+
+        # Full-year bounds (Ensemble only)
+        full_year_lo = pd.DataFrame(index=fy_index, columns=["Ensemble"], dtype=float)
+        full_year_hi = pd.DataFrame(index=fy_index, columns=["Ensemble"], dtype=float)
+        for ds in fy_index:
+            m = int(ds.month)
+            actual = B.seasonal_pivot_all.at[m, fy]
+            if pd.notna(actual):
+                full_year_lo.loc[ds, "Ensemble"] = float(actual)
+                full_year_hi.loc[ds, "Ensemble"] = float(actual)
+            else:
+                if ds in df_lo.index:
+                    full_year_lo.loc[ds, "Ensemble"] = float(df_lo.loc[ds, "Ensemble"])
+                else:
+                    full_year_lo.loc[ds, "Ensemble"] = float("nan")
+                if ds in df_hi.index:
+                    full_year_hi.loc[ds, "Ensemble"] = float(df_hi.loc[ds, "Ensemble"])
+                else:
+                    full_year_hi.loc[ds, "Ensemble"] = float("nan")
+
+        # Annual totals (full-year)
+        annual = float(np.nansum(full_year_df["Ensemble"].values))
+        annual_l = float(np.nansum(full_year_lo["Ensemble"].values))
+        annual_h = float(np.nansum(full_year_hi["Ensemble"].values))
+
+        return ForecastResult(
+            df_fc=df_fc,
+            df_lo=df_lo,
+            df_hi=df_hi,
+            full_year_df=full_year_df,
+            full_year_lo=full_year_lo,
+            full_year_hi=full_year_hi,
+            annual_total=annual,
+            annual_low=annual_l,
+            annual_high=annual_h,
+        )
 
 
 class ForecastPipeline:
@@ -565,6 +680,9 @@ class ForecastPipeline:
         """
         Write plot (PNG) and CSV artifacts for a run.
 
+        - If config.write_full_year_output is True and full-year frames are present,
+          the outputs contain 12 months; otherwise they contain only forecasted months.
+
         Returns
         -------
         str
@@ -572,18 +690,23 @@ class ForecastPipeline:
         """
         os.makedirs(out_dir, exist_ok=True)
 
+        use_full_year = bool(self.config.write_full_year_output and F.full_year_df is not None)
+        df_fc_plot = F.full_year_df if use_full_year else F.df_fc
+        df_lo_plot = F.full_year_lo if (use_full_year and F.full_year_lo is not None) else F.df_lo
+        df_hi_plot = F.full_year_hi if (use_full_year and F.full_year_hi is not None) else F.df_hi
+
         plt.figure(figsize=(12, 6))
         plt.fill_between(
-            [int(pd.to_datetime(d).month) for d in F.df_lo.index],
-            F.df_lo["Ensemble"].values,
-            F.df_hi["Ensemble"].values,
+            [int(pd.to_datetime(d).month) for d in df_lo_plot.index],
+            df_lo_plot["Ensemble"].values,
+            df_hi_plot["Ensemble"].values,
             color="gray",
             alpha=0.3,
             label="Ensemble CI",
         )
         plt.plot(
-            [int(pd.to_datetime(d).month) for d in F.df_fc.index],
-            F.df_fc["Ensemble"].values,
+            [int(pd.to_datetime(d).month) for d in df_fc_plot.index],
+            df_fc_plot["Ensemble"].values,
             marker="o",
             color="black",
             label="Ensemble",
@@ -593,13 +716,13 @@ class ForecastPipeline:
         styles["High_Midpoint"] = ("dashdot", "purple")
         styles["Low_Midpoint"] = ("dashdot", "brown")
 
-        for name in F.df_fc.columns:
+        for name in df_fc_plot.columns:
             if name == "Ensemble":
                 continue
             ls, col = styles.get(name, ("solid", "gray"))
             plt.plot(
-                [int(pd.to_datetime(d).month) for d in F.df_fc.index],
-                F.df_fc[name].values,
+                [int(pd.to_datetime(d).month) for d in df_fc_plot.index],
+                df_fc_plot[name].values,
                 marker="o",
                 linestyle=ls,
                 color=col,
@@ -622,21 +745,21 @@ class ForecastPipeline:
         hdr = ["Month", "Ensemble", "HighMidpoint", "LowMidpoint", "Low", "High"]
         model_cols = [
             c
-            for c in F.df_fc.columns
+            for c in df_fc_plot.columns
             if c not in ["Ensemble", "High_Midpoint", "Low_Midpoint"]
         ]
         csv_file = os.path.join(out_dir, "forecast.csv")
         lines = [",".join(hdr + model_cols)]
-        for ds in F.df_fc.index:
+        for ds in df_fc_plot.index:
             month_num = int(pd.to_datetime(ds).month)
             values = [
                 month_num,
-                f"{F.df_fc.loc[ds, 'Ensemble']:.2f}",
-                f"{F.df_fc.loc[ds, 'High_Midpoint']:.2f}",
-                f"{F.df_fc.loc[ds, 'Low_Midpoint']:.2f}",
-                f"{F.df_lo.loc[ds, 'Ensemble']:.2f}",
-                f"{F.df_hi.loc[ds, 'Ensemble']:.2f}",
-            ] + [f"{F.df_fc.loc[ds, c]:.2f}" for c in model_cols]
+                f"{df_fc_plot.loc[ds, 'Ensemble']:.2f}",
+                f"{df_fc_plot.loc[ds, 'High_Midpoint']:.2f}",
+                f"{df_fc_plot.loc[ds, 'Low_Midpoint']:.2f}",
+                f"{df_lo_plot.loc[ds, 'Ensemble']:.2f}",
+                f"{df_hi_plot.loc[ds, 'Ensemble']:.2f}",
+            ] + [f"{df_fc_plot.loc[ds, c]:.2f}" for c in model_cols]
             lines.append(",".join(map(str, values)))
         annual, annual_l, annual_h = F.annual_summary()
         lines.extend(
@@ -785,6 +908,28 @@ class ForecastPipeline:
                 state.series_id, state.forecast_year, result, str(out_dir)
             )
 
+            # Compose optional notes for Excel
+            notes_lines: List[str] = []
+            agg_name = self.operator.functional.get_name()
+            notes_lines.append(f"Aggregation: {agg_name}")
+            notes_lines.append(f"Mode: {self.config.aggregator_mode}")
+            notes_lines.append(f"Weighting: {self.config.weighting_metric}")
+            if self.operator.champion_spec:
+                notes_lines.append(
+                    f"Champion: {self.operator.champion_spec.get('name')} "
+                    f"params={self.operator.champion_spec.get('params')}"
+                )
+            if self.operator.leaderboard:
+                notes_lines.append("Leaderboard (penalized_score asc):")
+                for r in self.operator.leaderboard[: self.config.top_k_challengers + 1]:
+                    notes_lines.append(
+                        f" - {r['name']} penalized={r['penalized_score']:.4f} "
+                        f"tail={r['tail_smape']:.4f} oof={r['oof_smape']:.4f} "
+                        f"gap={r['generalization_gap']:.4f} "
+                        f"{'OVERFIT!' if r['flagged_overfit'] else ''}"
+                    )
+            notes = "\n".join(notes_lines) if notes_lines else None
+
             # Write/update the multi-sheet Excel workbook (config gated)
             if self.config.write_excel_results:
                 from .io.exporters import ExcelResultsWriter
@@ -797,9 +942,16 @@ class ForecastPipeline:
                     "Low",
                     "High",
                 ]
+
+                # Select which frames to send to Excel (full-year optional)
+                use_full_year = bool(self.config.write_full_year_output and result.full_year_df is not None)
+                df_fc_for_excel = result.full_year_df if use_full_year else result.df_fc
+                df_lo_for_excel = result.full_year_lo if use_full_year and result.full_year_lo is not None else result.df_lo
+                df_hi_for_excel = result.full_year_hi if use_full_year and result.full_year_hi is not None else result.df_hi
+
                 model_cols = [
                     c
-                    for c in result.df_fc.columns
+                    for c in df_fc_for_excel.columns
                     if c not in ["Ensemble", "High_Midpoint", "Low_Midpoint"]
                 ]
                 annual, annual_l, annual_h = result.annual_summary()
@@ -809,14 +961,15 @@ class ForecastPipeline:
                 ).write(
                     sheet_name=state.series_id,
                     header=hdr,
-                    df_fc=result.df_fc,
-                    df_lo=result.df_lo,
-                    df_hi=result.df_hi,
+                    df_fc=df_fc_for_excel,
+                    df_lo=df_lo_for_excel,
+                    df_hi=df_hi_for_excel,
                     model_cols=model_cols,
                     annual=annual,
                     annual_l=annual_l,
                     annual_h=annual_h,
                     plot_file=plot_file,
+                    notes=notes,
                 )
 
             meta = store.build_meta(
@@ -836,6 +989,7 @@ class ForecastPipeline:
                     "residual_ci_error_mode": self.config.residual_ci_error_mode,
                     "residual_ci_similar_month_pool": self.config.residual_ci_similar_month_pool,
                     "ridge_non_negative": self.config.ridge_non_negative,
+                    "write_full_year_output": self.config.write_full_year_output,
                 },
                 dataset_fingerprint=store.dataset_fingerprint_from_tidy(
                     state.full_df_all

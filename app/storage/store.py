@@ -193,7 +193,7 @@ class ForecastStore:
         """
         Persist retro metrics:
         - Write as JSON under the evaluated run's directory
-        - Append a row to metrics_history with identifiers and timestamp
+        - Append a row to metrics history with identifiers and timestamp
         """
         rdir = self.run_dir(series_id, year, run_id)
         _to_json(retro_metrics, rdir / "retro_metrics.json")

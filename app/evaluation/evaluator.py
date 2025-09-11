@@ -1,3 +1,4 @@
+# app/evaluation/evaluator.py
 """
 Evaluator: computes metrics for a given run and retroactively evaluates prior runs
 once new actuals arrive. Keeps a metrics history to monitor convergence.
@@ -7,6 +8,11 @@ Updates
 - Added explicit alignment/length checks in compute_current_run_metrics and
   retro_evaluate_previous for clarity (no behavior change).
 - Preserves NaN-safe behavior: returns NaNs when no evaluable overlap exists.
+
+Notes (2025-09-11)
+------------------
+- The Evaluator operates on overlap months only. Full-year roll-ups are handled
+  in the pipeline/operator and are not validated here.
 """
 
 from __future__ import annotations
@@ -55,7 +61,6 @@ class Evaluator:
 
         # Explicit alignment/length check (clarity)
         if len(pred.index) != len(idx):
-            # Reindex already ensured shape equality; this is defensive and should not trigger
             pred = pred.reindex(idx)
 
         mask = pred.notna()
