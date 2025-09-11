@@ -4,6 +4,8 @@ Aggregation functionals for combining model forecasts into an ensemble.
 
 Adds:
 - coefficients() optional method to inspect learned weights/coefficients for overfit scanning (returns dict or None)
+- Robust inference-time fallbacks in stackers (Ridge/RandomForest): when input rows contain NaNs,
+  return a row-wise mean (skipna) instead of calling the estimator, which cannot handle NaNs.
 """
 
 from __future__ import annotations
@@ -177,10 +179,15 @@ class RidgeStackingFunctional(AggregationFunctional):
         return self
 
     def aggregate(self, M: pd.DataFrame) -> pd.Series:
+        # Fallback to row-wise mean when the model isn't fitted or NaNs are present in inputs
         if self._model is None:
             return M.mean(axis=1, skipna=True)
         cols = [c for c in self._model_names if c in M.columns]
-        X = M[cols].values
+        if not cols:
+            return pd.Series([np.nan] * len(M), index=M.index, dtype=float)
+        X = M[cols].values.astype(float)
+        if not np.all(np.isfinite(X)):
+            return M[cols].mean(axis=1, skipna=True)
         preds = self._model.predict(X)
         return pd.Series(preds, index=M.index, dtype=float)
 
@@ -199,7 +206,7 @@ class RandomTreesStackingFunctional(AggregationFunctional):
     min_samples_leaf: int = 2
 
     def __post_init__(self):
-        self._model = None
+        self._model: Optional[RandomForestRegressor] = None
         self._model_names: Optional[List[str]] = None
 
     def fit(
@@ -226,10 +233,15 @@ class RandomTreesStackingFunctional(AggregationFunctional):
         return self
 
     def aggregate(self, M: pd.DataFrame) -> pd.Series:
+        # Fallback to row-wise mean when the model isn't fitted or NaNs are present in inputs
         if self._model is None:
             return M.mean(axis=1, skipna=True)
         cols = [c for c in self._model_names if c in M.columns]
-        X = M[cols].values
+        if not cols:
+            return pd.Series([np.nan] * len(M), index=M.index, dtype=float)
+        X = M[cols].values.astype(float)
+        if not np.all(np.isfinite(X)):
+            return M[cols].mean(axis=1, skipna=True)
         preds = self._model.predict(X)
         return pd.Series(preds, index=M.index, dtype=float)
 

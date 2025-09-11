@@ -27,6 +27,7 @@ import importlib
 import pkgutil
 from typing import List, Optional
 
+import numpy as np
 import pandas as pd
 
 from app.adapters.location_adapter import (
@@ -100,7 +101,7 @@ def _handle_csv(args: argparse.Namespace) -> int:
     df["ds"] = pd.to_datetime(df["ds"], errors="coerce")
     df = df.dropna(subset=["ds"]).sort_values("ds").reset_index(drop=True)
 
-    # Build seasonal pivots
+    # Build seasonal pivots; ensure forecast_year column exists (as NaN) for detection of missing months
     fy: int = int(args.forecast_year)
     months = range(1, 13)
     pivot = (
@@ -109,6 +110,9 @@ def _handle_csv(args: argparse.Namespace) -> int:
         .reindex(index=months)
         .astype(float)
     )
+    if fy not in pivot.columns:
+        pivot[fy] = np.nan  # allow pipeline to forecast all months for FY
+
     all_years = [y for y in sorted(pivot.columns.astype(int).tolist()) if y <= fy]
     hist_years = [y for y in all_years if y < fy]
 
@@ -137,7 +141,8 @@ def _handle_csv(args: argparse.Namespace) -> int:
         cfg.aggregator = str(args.aggregator)
     if args.models:
         cfg.models = list(args.models)
-    if args.no - excel:
+    # Correctly use the argparse attribute name for the --no-excel flag
+    if args.no_excel:
         cfg.write_excel_results = False
 
     save_dir: Optional[str] = args.save_dir if args.save_dir != "" else None

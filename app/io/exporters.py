@@ -1,13 +1,19 @@
 # app/io/exporters.py
 """
 Writers/exporters for forecast artifacts (Excel workbook).
+
+Enhancements
+------------
+- Optional 'notes' block appended below the annual summary (e.g., champion/leaderboard).
+- Freeze panes (header row + first column) for better UX.
+- Autosize columns based on content.
 """
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import List
+from typing import List, Optional
 
 import pandas as pd
 from openpyxl import Workbook, load_workbook
@@ -18,6 +24,11 @@ from openpyxl.drawing.image import Image as XLImage
 class ExcelResultsWriter:
     """
     Writes / appends a worksheet per series into forecasts/<year>_results.xlsx.
+
+    Parameters
+    ----------
+    forecast_year : int
+        Year used to determine workbook path naming convention.
     """
 
     forecast_year: int
@@ -34,7 +45,32 @@ class ExcelResultsWriter:
         annual_l: float,
         annual_h: float,
         plot_file: str,
+        notes: Optional[str] = None,
     ) -> None:
+        """
+        Write or overwrite a worksheet with the forecast results.
+
+        Parameters
+        ----------
+        sheet_name : str
+            Desired sheet name (will be truncated/deduped to satisfy Excel's 31-char limit).
+        header : List[str]
+            Column headers for the leading columns (Month, Ensemble, HighMidpoint, LowMidpoint, Low, High).
+        df_fc : pd.DataFrame
+            Point forecasts (including 'Ensemble' and per-model columns).
+        df_lo : pd.DataFrame
+            Lower CI bound; must include 'Ensemble'.
+        df_hi : pd.DataFrame
+            Upper CI bound; must include 'Ensemble'.
+        model_cols : List[str]
+            List of per-model column names in df_fc to append after the standard columns.
+        annual, annual_l, annual_h : float
+            Annual totals and CI bounds for the ensemble.
+        plot_file : str
+            Path to the PNG plot to embed (best-effort).
+        notes : Optional[str]
+            Optional multi-line text block appended for audit details (champion, leaderboard, etc.).
+        """
         wb_path = os.path.join("forecasts", f"{self.forecast_year}_results.xlsx")
         os.makedirs(os.path.dirname(wb_path), exist_ok=True)
 
@@ -45,6 +81,7 @@ class ExcelResultsWriter:
             if "Sheet" in wb.sheetnames:
                 del wb["Sheet"]
 
+        # Excel sheet name max length is 31; dedupe if needed
         base_name = sheet_name[:31]
         name = base_name
         suffix = 1
@@ -52,13 +89,17 @@ class ExcelResultsWriter:
             suffix += 1
             name = f"{base_name[:28]}_{suffix}"
 
+        # Create or clear the sheet
         if name in wb.sheetnames:
             ws = wb[name]
             ws.delete_rows(1, ws.max_row)
         else:
             ws = wb.create_sheet(title=name)
 
-        ws.append(header)
+        # Header
+        ws.append(header + model_cols)
+
+        # Rows
         for ds in df_fc.index:
             month_num = int(pd.to_datetime(ds).month)
             row = [
@@ -71,14 +112,37 @@ class ExcelResultsWriter:
             ] + [float(df_fc.loc[ds, c]) for c in model_cols]
             ws.append(row)
 
+        # Annual summary and optional notes
         ws.append([])
         ws.append([f"Annual: ${annual:.2f} (CI: ${annual_l:.2f} - ${annual_h:.2f})"])
+        if notes:
+            ws.append([])
+            for line in notes.splitlines():
+                ws.append([line])
 
+        # Embed plot best-effort
         try:
             img = XLImage(plot_file)
             anchor_row = ws.max_row + 2
             ws.add_image(img, f"A{anchor_row}")
         except Exception:
             pass
+
+        # Freeze header row and first column
+        ws.freeze_panes = "B2"
+
+        # Autosize columns by content length (simple heuristic)
+        for col_cells in ws.columns:
+            try:
+                first_cell = next(iter(col_cells))
+            except StopIteration:
+                continue
+            col_letter = first_cell.column_letter
+            max_len = 0
+            for cell in col_cells:
+                val_len = len(str(cell.value)) if cell.value is not None else 0
+                if val_len > max_len:
+                    max_len = val_len
+            ws.column_dimensions[col_letter].width = min(max(12, max_len + 2), 40)
 
         wb.save(wb_path)

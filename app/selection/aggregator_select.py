@@ -2,15 +2,12 @@
 """
 Champion–Challenger selection for aggregation functionals.
 
-We evaluate multiple AggregationFunctional candidates using:
-  - OOF predictions (all folds) to get an in-sample proxy error (SMAPE)
-  - A trailing validation window L (the last L known months = "tail") to estimate generalization
-  - Overfit guard: reject/penalize candidates with large generalization gaps
-  - Complexity penalty: prefer simpler aggregators when scores are close
-
-Outputs:
-  - Champion spec and an ordered leaderboard with metrics and flags
-  - Ready-to-use fitted champion functional
+Enhancements
+------------
+- Adds a minimum model-coverage constraint (min_models_covered) to avoid selecting
+  functionals that only work on a narrow subset of models in the tail window.
+- Adds a stability tie-breaker using tail residual variance (very small weight).
+- Retains overfit guard (ratio/absolute gap) and complexity penalty.
 
 Assumptions
 -----------
@@ -19,11 +16,6 @@ Assumptions
     y: (n_samples,)
     oof_df: DataFrame with index 'ds' and columns per-model predictions + 'actual'
 - tail_df: slice of oof_df for the last L months available (chronological order)
-
-Fixes
------
-- Removed inner imports in AggregatorFactory.create (BLEND case) that
-  shadowed already-imported names and triggered UnboundLocalError.
 """
 
 from __future__ import annotations
@@ -101,12 +93,15 @@ class OverfitGuard:
     abs_tol  : tail_smape - oof_smape <= abs_tol OR else flag
     min_tail_months: need at least this many months in the tail for guard to apply
     complexity_penalty: scale factor multiplied by complexity score
+    min_models_covered: minimum average fraction of models with finite predictions across
+                        tail rows (0.0–1.0). Set to 0.0 to disable.
     """
 
     ratio_tol: float = 0.35
     abs_tol: float = 0.05
     min_tail_months: int = 3
     complexity_penalty: float = 0.02  # 2 pts per unit complexity
+    min_models_covered: float = 0.0
 
 
 def _complexity_of(name: str) -> float:
@@ -141,6 +136,8 @@ class CandidateScore:
     complexity: float
     penalized_score: float
     flagged_overfit: bool
+    tail_resid_var: float
+    avg_model_coverage: float
 
 
 @dataclass
@@ -159,6 +156,7 @@ class ChampionChallengerSelector:
     - Compute OOF SMAPE (functional on X)
     - Compute tail SMAPE using oof_df restricted to last L months (tail_df)
     - Penalize complexity and overfit gap to get a final score
+    - Require minimum model coverage in the tail window (optional)
     - Pick lowest penalized_score as champion; retain full leaderboard
     """
 
@@ -196,10 +194,23 @@ class ChampionChallengerSelector:
                 mask = np.isfinite(preds_tail) & np.isfinite(a_tail)
                 if np.any(mask):
                     tail_s = _smape(a_tail[mask], preds_tail[mask])
+                    # Stability: tail residual variance (tie-breaker)
+                    tail_resid_var = float(np.nanvar(a_tail[mask] - preds_tail[mask]))
                 else:
                     tail_s = float("nan")
+                    tail_resid_var = float("nan")
+                # Model coverage across tail rows
+                M = tail_df[model_names].to_numpy(dtype=float)
+                per_row_cov = (
+                    np.mean(np.isfinite(M), axis=1) if M.size else np.array([])
+                )
+                avg_cov = (
+                    float(np.nanmean(per_row_cov)) if per_row_cov.size else float("nan")
+                )
             else:
                 tail_s = float("nan")
+                tail_resid_var = float("nan")
+                avg_cov = float("nan")
 
             # Gap and overfit flag
             gap = float("nan")
@@ -207,6 +218,7 @@ class ChampionChallengerSelector:
             if (
                 np.isfinite(oof_s)
                 and np.isfinite(tail_s)
+                and (tail_df is not None)
                 and len(tail_df) >= self.guard.min_tail_months
             ):
                 gap = max(0.0, tail_s - oof_s)
@@ -216,18 +228,27 @@ class ChampionChallengerSelector:
                 ):
                     flagged = True
 
-            # Complexity penalty
+            # Complexity penalty and base score
             cx = _complexity_of(spec.name)
-            penalty = cx * self.guard.complexity_penalty
-            penalized = (
-                (
-                    tail_s
-                    if np.isfinite(tail_s)
-                    else (oof_s if np.isfinite(oof_s) else 1.0)
-                )
-                + penalty
-                + (gap if np.isfinite(gap) else 0.0) * 0.5  # half-weight the raw gap
+            base_score = (
+                tail_s
+                if np.isfinite(tail_s)
+                else (oof_s if np.isfinite(oof_s) else 1.0)
             )
+            penalty = cx * self.guard.complexity_penalty
+            # Half-weight the raw gap
+            penalized = base_score + penalty + (gap if np.isfinite(gap) else 0.0) * 0.5
+            # Stability tie-breaker: tiny weight on residual variance
+            if np.isfinite(tail_resid_var):
+                penalized += 0.001 * tail_resid_var
+
+            # Coverage constraint (optional)
+            if (
+                self.guard.min_models_covered > 0.0
+                and np.isfinite(avg_cov)
+                and avg_cov < self.guard.min_models_covered
+            ):
+                penalized = float("inf")
 
             scores.append(
                 CandidateScore(
@@ -238,6 +259,8 @@ class ChampionChallengerSelector:
                     complexity=cx,
                     penalized_score=penalized,
                     flagged_overfit=flagged,
+                    tail_resid_var=tail_resid_var,
+                    avg_model_coverage=avg_cov,
                 )
             )
 

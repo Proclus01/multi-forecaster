@@ -1,3 +1,4 @@
+# app/models/src/neuralprophet_model.py
 from __future__ import annotations
 
 import os
@@ -64,7 +65,7 @@ class NeuralProphetModel(ForecastModel):
     Hardened NeuralProphet wrapper with:
       - LR finder enabled but sandboxed (no project clutter)
       - Robust column extraction across NP versions
-      - Fallback CI band controlled by config.np_fallback_ci_pct (±p%) if quantiles missing
+      - Fallback CI band controlled by config.np_fallback_ci_pct (±p%) or MAD-based band when quantiles missing
       - Model caching keyed by training snapshot to avoid repeated refits in CV/final fit
     """
 
@@ -86,7 +87,7 @@ class NeuralProphetModel(ForecastModel):
 
         self._sp_ref = seasonal_pivot.copy() if seasonal_pivot is not None else None
 
-        # Prepare history
+        # Prepare history (monotonic, no gaps; allow interpolation)
         hist = full_df.copy()
         hist["ds"] = pd.to_datetime(hist["ds"], errors="coerce")
         hist = hist.sort_values("ds").reset_index(drop=True)
@@ -114,7 +115,13 @@ class NeuralProphetModel(ForecastModel):
 
         # cache key
         tys = tuple(getattr(self.config, "train_years", []) or [])
-        key = ("NP", tys, int(hist["ds"].iloc[0].value), int(hist["ds"].iloc[-1].value), int(len(hist)))
+        key = (
+            "NP",
+            tys,
+            int(hist["ds"].iloc[0].value),
+            int(hist["ds"].iloc[-1].value),
+            int(len(hist)),
+        )
 
         cached = self.__class__._model_cache.get(key, None)
         if cached is not None:
@@ -154,10 +161,16 @@ class NeuralProphetModel(ForecastModel):
         return out
 
     def predict(self, periods: int) -> pd.DataFrame:
-        idx = pd.date_range(self._last_date + pd.offsets.MonthBegin(1), periods=periods, freq="MS")
+        idx = pd.date_range(
+            self._last_date + pd.offsets.MonthBegin(1), periods=periods, freq="MS"
+        )
         if self._model is None or periods <= 0:
             return pd.DataFrame(
-                {"forecast": [np.nan] * periods, "ci_lower": [np.nan] * periods, "ci_upper": [np.nan] * periods},
+                {
+                    "forecast": [np.nan] * periods,
+                    "ci_lower": [np.nan] * periods,
+                    "ci_upper": [np.nan] * periods,
+                },
                 index=idx,
             ).rename_axis("ds")
 
@@ -167,15 +180,25 @@ class NeuralProphetModel(ForecastModel):
         except Exception as e:
             warnings.warn(f"NeuralProphet prediction failed: {e}")
             return pd.DataFrame(
-                {"forecast": [np.nan] * periods, "ci_lower": [np.nan] * periods, "ci_upper": [np.nan] * periods},
+                {
+                    "forecast": [np.nan] * periods,
+                    "ci_lower": [np.nan] * periods,
+                    "ci_upper": [np.nan] * periods,
+                },
                 index=idx,
             ).rename_axis("ds")
 
         yhat, lo, hi = _scan_for_forecast_columns(fc)
 
-        yhat_arr = np.array(yhat if yhat is not None else np.full(len(fc), np.nan), dtype=float)
-        lo_arr = np.array(lo if lo is not None else np.full(len(fc), np.nan), dtype=float)
-        hi_arr = np.array(hi if hi is not None else np.full(len(fc), np.nan), dtype=float)
+        yhat_arr = np.array(
+            yhat if yhat is not None else np.full(len(fc), np.nan), dtype=float
+        )
+        lo_arr = np.array(
+            lo if lo is not None else np.full(len(fc), np.nan), dtype=float
+        )
+        hi_arr = np.array(
+            hi if hi is not None else np.full(len(fc), np.nan), dtype=float
+        )
 
         # Patch non-finite point forecasts with month-of-year fallback
         if not np.all(np.isfinite(yhat_arr)):
@@ -183,32 +206,52 @@ class NeuralProphetModel(ForecastModel):
             bad = ~np.isfinite(yhat_arr)
             yhat_arr[bad] = fb[bad]
 
-        # Fallback CI band ±p% if quantiles missing
-        pct = float(getattr(self.config, "np_fallback_ci_pct", getattr(self.config, "fallback_ci_pct", 0.20)))
+        # Robust CI fallback:
+        # - Prefer MAD-based symmetric band if quantiles missing (more robust than mean spread)
+        # - Otherwise fall back to ±pct of point forecast.
+        pct = float(
+            getattr(
+                self.config,
+                "np_fallback_ci_pct",
+                getattr(self.config, "fallback_ci_pct", 0.20),
+            )
+        )
         if not np.all(np.isfinite(lo_arr)) or not np.all(np.isfinite(hi_arr)):
-            # If no quantiles at all, symmetric bounds ±pct
-            if not np.any(np.isfinite(lo_arr)) and not np.any(np.isfinite(hi_arr)):
-                lo_arr = (1.0 - pct) * yhat_arr
-                hi_arr = (1.0 + pct) * yhat_arr
+            finite_y = yhat_arr[np.isfinite(yhat_arr)]
+            if finite_y.size >= 3:
+                med = float(np.median(finite_y))
+                mad = float(np.median(np.abs(finite_y - med)))
+                mad_std = 1.4826 * mad
+                z = 1.645  # ~90% interval
+                lo_fb = np.clip(yhat_arr - z * mad_std, 0, None)
+                hi_fb = np.clip(yhat_arr + z * mad_std, 0, None)
             else:
-                mask = np.isfinite(lo_arr) & np.isfinite(hi_arr)
-                if not np.any(mask):
-                    lo_arr = (1.0 - pct) * yhat_arr
-                    hi_arr = (1.0 + pct) * yhat_arr
-                else:
-                    spread = np.nanmean(hi_arr[mask] - lo_arr[mask])
-                    lo_arr = np.where(np.isfinite(lo_arr), lo_arr, yhat_arr - 0.5 * spread)
-                    hi_arr = np.where(np.isfinite(hi_arr), hi_arr, yhat_arr + 0.5 * spread)
+                lo_fb = (1.0 - pct) * yhat_arr
+                hi_fb = (1.0 + pct) * yhat_arr
+
+            if not np.any(np.isfinite(lo_arr)) and not np.any(np.isfinite(hi_arr)):
+                lo_arr, hi_arr = lo_fb, hi_fb
+            else:
+                lo_arr = np.where(np.isfinite(lo_arr), lo_arr, lo_fb)
+                hi_arr = np.where(np.isfinite(hi_arr), hi_arr, hi_fb)
 
         yhat_arr = np.clip(yhat_arr, 0, None)
         lo_arr = np.clip(lo_arr, 0, None)
         hi_arr = np.clip(hi_arr, 0, None)
 
         if not np.all(np.isfinite(yhat_arr)):
-            warnings.warn("NeuralProphet produced non-finite forecasts after fallback; returning NaNs.")
+            warnings.warn(
+                "NeuralProphet produced non-finite forecasts after fallback; returning NaNs."
+            )
             return pd.DataFrame(
-                {"forecast": [np.nan] * periods, "ci_lower": [np.nan] * periods, "ci_upper": [np.nan] * periods},
+                {
+                    "forecast": [np.nan] * periods,
+                    "ci_lower": [np.nan] * periods,
+                    "ci_upper": [np.nan] * periods,
+                },
                 index=idx,
             ).rename_axis("ds")
 
-        return pd.DataFrame({"forecast": yhat_arr, "ci_lower": lo_arr, "ci_upper": hi_arr}, index=idx).rename_axis("ds")
+        return pd.DataFrame(
+            {"forecast": yhat_arr, "ci_lower": lo_arr, "ci_upper": hi_arr}, index=idx
+        ).rename_axis("ds")

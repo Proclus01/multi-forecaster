@@ -23,8 +23,25 @@ class ProphetModel(ForecastModel):
             self._last_date = pd.to_datetime(full_df["ds"]).max()
             return
 
-        self._history = full_df.copy()
-        self._last_date = self._history["ds"].max()
+        # Sanitize history: sort, deduplicate by ds (keep last), and coerce dates
+        hist = full_df.copy()
+        hist["ds"] = pd.to_datetime(hist["ds"], errors="coerce")
+        hist = (
+            hist.dropna(subset=["ds"])
+            .sort_values("ds")
+            .drop_duplicates(subset=["ds"], keep="last")
+            .reset_index(drop=True)
+        )
+        if hist.empty:
+            warnings.warn(
+                "Prophet: no valid history after sanitation; model will output NaNs."
+            )
+            self._model = None
+            self._last_date = pd.to_datetime(full_df["ds"]).max()
+            return
+
+        self._history = hist
+        self._last_date = hist["ds"].max()
         m = Prophet(yearly_seasonality=True)
         m.fit(self._history)
         self._model = m

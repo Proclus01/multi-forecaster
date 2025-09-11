@@ -8,7 +8,7 @@ This isolates any business-specific naming and rules from the open-source core.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict
 
 import numpy as np
 import pandas as pd
@@ -67,17 +67,22 @@ class LocationDataAdapter:
                 s = s.replace(0, np.nan)
             seasonal_pivot_all[y] = s
 
+        # Build tidy history excluding NaNs robustly
         recs_all = [
             {"ds": pd.to_datetime(f"{y}-{int(m):02d}-01"), "y": float(v)}
             for y in all_years
             for m, v in seasonal_pivot_all[y].items()
-            if not (isinstance(v, float) and np.isnan(v))
+            if pd.notna(v)  # robust NaN check across dtypes
         ]
         full_df_all = pd.DataFrame(recs_all).sort_values("ds").reset_index(drop=True)
+        # Defensive: drop any residual NaNs and ensure order
+        full_df_all = (
+            full_df_all.dropna(subset=["y"]).sort_values("ds").reset_index(drop=True)
+        )
 
         history_years = [y for y in all_years if y < fy]
         seasonal_pivot_base = seasonal_pivot_all[history_years]
-        full_df_base = full_df_all[full_df_all["ds"].dt.year < fy]
+        full_df_base = full_df_all[full_df_all["ds"].dt.year < fy].copy()
 
         last_observed_date = pd.to_datetime(full_df_all["ds"]).max()
 

@@ -12,8 +12,6 @@ Local filesystem implementation (default). Files per run:
 Auxiliary:
 - LATEST              → text file containing latest run_id for a series/year
 - metrics_history.parquet (or CSV) → cumulative history of retro metrics per run
-
-All APIs are filesystem-path based to ease future S3/GCS backends (swap write/read methods).
 """
 
 from __future__ import annotations
@@ -192,11 +190,27 @@ class ForecastStore:
     def save_retro_metrics(
         self, series_id: str, year: int, run_id: str, retro_metrics: Dict
     ) -> None:
+        """
+        Persist retro metrics:
+        - Write as JSON under the evaluated run's directory
+        - Append a row to metrics_history with identifiers and timestamp
+        """
         rdir = self.run_dir(series_id, year, run_id)
         _to_json(retro_metrics, rdir / "retro_metrics.json")
-        # Append to metrics history
+
+        # Append to metrics history with identifiers
         hist_pq = self.metrics_history_path(series_id, year)
-        row = pd.DataFrame([retro_metrics])
+        row = pd.DataFrame(
+            [
+                {
+                    "series_id": series_id,
+                    "year": year,
+                    "run_id_evaluated": retro_metrics.get("run_id_evaluated", run_id),
+                    "saved_at": _now_iso(),
+                    **retro_metrics,
+                }
+            ]
+        )
         try:
             if hist_pq.exists():
                 hist = pd.read_parquet(hist_pq)
@@ -213,6 +227,7 @@ class ForecastStore:
                 hist = pd.concat([hist, row], ignore_index=True)
                 hist.to_csv(csv, index=False)
             else:
+                _ensure_dir(csv.parent)
                 row.to_csv(csv, index=False)
 
     # ---------- Helpers for meta ----------
@@ -242,3 +257,20 @@ class ForecastStore:
     @staticmethod
     def dataset_fingerprint_from_tidy(df: pd.DataFrame) -> str:
         return _fingerprint_df(df)
+
+    # ---------- Convenience ----------
+    def load_latest_bundle(
+        self, series_id: str, year: int
+    ) -> Tuple[Optional[str], Optional[pd.DataFrame], Optional[Dict]]:
+        """
+        Convenience: return (run_id, predictions_df, state_dict) for the latest run,
+        or (None, None, None) if nothing exists.
+        """
+        rid = self.get_latest(series_id, year)
+        if not rid:
+            return None, None, None
+        return (
+            rid,
+            self.load_predictions(series_id, year, rid),
+            self.load_state(series_id, year, rid),
+        )

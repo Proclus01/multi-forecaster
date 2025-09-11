@@ -4,8 +4,10 @@ Forecasting pipeline with Champion–Challenger selection, storage, evaluation,
 configurable fallback CI band for NP, model caching, reduced logging noise, and text progress bars.
 
 Updates/fixes in this version:
-- The Excel workbook writer is now executed when `config.write_excel_results` is True.
-- `_plot_and_csv` returns the plot path so the Excel writer can embed the chart.
+- Robust NaN handling for missing-month detection and "respect known actuals" via pd.isna/pd.notna.
+- Warm-start support for OnlineInverseErrorWeightsFunctional using previous run state (when available).
+- Optional online update of inverse-error weights using newly available FY actuals before forecasting.
+- Single-line summary log per run with aggregator and annual CI.
 """
 
 from __future__ import annotations
@@ -322,7 +324,7 @@ class EnsembleForecastOperator(ForecastOperator):
         missing_months = [
             int(m)
             for m, v in B.seasonal_pivot_all[fy].items()
-            if isinstance(v, float) and np.isnan(v)
+            if pd.isna(v)  # robust NaN check
         ]
         needed_dates = pd.DatetimeIndex(
             [pd.to_datetime(f"{fy}-{m:02d}-01") for m in missing_months], name="ds"
@@ -388,10 +390,10 @@ class EnsembleForecastOperator(ForecastOperator):
         for ds in df_fc.index:
             m = int(ds.month)
             actual = B.seasonal_pivot_all.at[m, fy]
-            if not (isinstance(actual, float) and np.isnan(actual)):
-                df_fc.loc[ds, :] = actual
-                df_lo.loc[ds, :] = actual
-                df_hi.loc[ds, :] = actual
+            if pd.notna(actual):  # robust NaN check
+                df_fc.loc[ds, :] = float(actual)
+                df_lo.loc[ds, :] = float(actual)
+                df_hi.loc[ds, :] = float(actual)
 
         # Midpoint helpers (for consumer UIs)
         df_fc["High_Midpoint"] = (df_fc["Ensemble"] + df_hi["Ensemble"]) / 2.0
@@ -661,8 +663,93 @@ class ForecastPipeline:
                     if len(cur) < 3 and len(old) > 0:
                         self.operator.residuals_by_month[m] = old
 
+        # Warm-start OnlineInverseError weights if previous state used it
+        if prev:
+            prev_func_state = prev.get("functional_state")
+            prev_func_name = prev.get("functional_name")
+            if (
+                prev_func_name == "OnlineInverseErrorWeightsFunctional"
+                and isinstance(
+                    self.operator.functional, OnlineInverseErrorWeightsFunctional
+                )
+                and isinstance(prev_func_state, dict)
+            ):
+                try:
+                    self.operator.functional = (
+                        OnlineInverseErrorWeightsFunctional.from_state(prev_func_state)
+                    )
+                    self.logger.info(
+                        "Warm-started ONLINE_INVERSE_ERROR weights from previous run."
+                    )
+                except Exception:
+                    self.logger.warning(
+                        "Failed to warm-start ONLINE_INVERSE_ERROR; continuing with freshly fitted weights."
+                    )
+
         # Quick incremental backtests
         self.incremental_backtests(state, self.operator.functional)
+
+        # Optional streaming update before forecasting if FY actuals exist
+        try:
+            if isinstance(
+                self.operator.functional, OnlineInverseErrorWeightsFunctional
+            ):
+                fy = state.forecast_year
+                fy_actuals = state.seasonal_pivot_all[fy].dropna()
+                if not fy_actuals.empty:
+                    idx = pd.to_datetime(
+                        [f"{fy}-{int(m):02d}-01" for m in fy_actuals.index]
+                    )
+                    preds_rows = []
+                    for m in fy_actuals.index:
+                        df_train = state.full_df_all[
+                            state.full_df_all["ds"].dt.year < fy
+                        ].copy()
+                        prior = [pm for pm in fy_actuals.index if pm < m]
+                        for pm in prior:
+                            df_train = pd.concat(
+                                [
+                                    df_train,
+                                    pd.DataFrame(
+                                        [
+                                            {
+                                                "ds": pd.to_datetime(
+                                                    f"{fy}-{int(pm):02d}-01"
+                                                ),
+                                                "y": float(
+                                                    state.seasonal_pivot_all.at[pm, fy]
+                                                ),
+                                            }
+                                        ]
+                                    ),
+                                ],
+                                ignore_index=True,
+                            )
+                        df_train = df_train.sort_values("ds").reset_index(drop=True)
+                        # Seasonal pivot for one-step predict limited to history years
+                        sp_for_mc = (
+                            state.seasonal_pivot_all[state.history_years]
+                            if state.history_years
+                            else pd.DataFrame()
+                        )
+                        row = self.operator.models.one_step_predict(df_train, sp_for_mc)
+                        row["ds"] = pd.to_datetime(f"{fy}-{int(m):02d}-01")
+                        preds_rows.append(row)
+                    if preds_rows:
+                        preds_df = pd.DataFrame(preds_rows).set_index("ds").reindex(idx)
+                        actuals_series = pd.Series(
+                            fy_actuals.values, index=idx, dtype=float
+                        )
+                        self.operator.functional.update(
+                            actuals=actuals_series, preds=preds_df
+                        )
+                        self.logger.info(
+                            "ONLINE_INVERSE_ERROR: weights updated using %d FY actual months.",
+                            len(fy_actuals),
+                        )
+        except Exception:
+            # Streaming update is best-effort; proceed regardless
+            pass
 
         # Forecast
         result = self.operator.forecast(state)
@@ -677,7 +764,7 @@ class ForecastPipeline:
                 state.series_id, state.forecast_year, result, str(out_dir)
             )
 
-            # NEW: write/update the multi-sheet Excel workbook (config gated)
+            # Write/update the multi-sheet Excel workbook (config gated)
             if self.config.write_excel_results:
                 from .io.exporters import ExcelResultsWriter
 
@@ -718,7 +805,6 @@ class ForecastPipeline:
                     "aggregator_candidates": self.config.aggregator_candidates,
                     "validation_tail_months": self.config.validation_tail_months,
                     "overfit_ratio_tol": self.config.overfit_ratio_tol,
-                    "overfit_abs_tol": self.config.overfit_abs_tol,
                     "models": self.config.models,
                     "np_fallback_ci_pct": self.config.np_fallback_ci_pct,
                 },
@@ -771,5 +857,19 @@ class ForecastPipeline:
                     retro["smape"],
                     retro["rmse"],
                 )
+
+        # Summary line for logs
+        annual, annual_l, annual_h = result.annual_summary()
+        agg_name = self.operator.functional.get_name()
+        self.logger.info(
+            "[%s %d] %s | Annual: $%.2f (CI: $%.2f – $%.2f) | Run: %s",
+            state.series_id,
+            state.forecast_year,
+            agg_name,
+            annual,
+            annual_l,
+            annual_h,
+            run_id,
+        )
 
         return result
